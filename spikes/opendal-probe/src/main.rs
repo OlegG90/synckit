@@ -94,6 +94,14 @@ async fn probe_webdav(url: &str, creds: Option<(String, String)>) -> Result<(), 
         // The same questions asked of the server directly, on a file that exists.
         op.write("raw.txt", "one").await.map_err(|e| format!("write: {e}"))?;
         let etag = op.stat("raw.txt").await.map_err(|e| format!("stat: {e}"))?.etag().map(str::to_owned);
+        println!("-- right after the write (etag {})", etag.as_deref().unwrap_or("none"));
+        raw_conditional(url, &root, creds.as_ref(), etag.as_deref());
+        // Apache marks an ETag weak (W/"…") while the file is less than a second old, and If-Match
+        // compares strongly, so a weak tag never matches. Ask again once the file has settled.
+        op.write("raw.txt", "settled").await.map_err(|e| format!("write: {e}"))?;
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        let etag = op.stat("raw.txt").await.map_err(|e| format!("stat: {e}"))?.etag().map(str::to_owned);
+        println!("-- 2.5 s after the write (etag {})", etag.as_deref().unwrap_or("none"));
         raw_conditional(url, &root, creds.as_ref(), etag.as_deref());
         Ok(())
     }

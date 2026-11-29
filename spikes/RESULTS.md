@@ -11,9 +11,10 @@
 ## Verdict
 
 OpenDAL fits as the base of the store layer, **with SyncKit doing the conditional write for WebDAV
-itself**. Nothing found blocks it; two things have to be done around it (TLS provider, WebDAV `If-Match`).
+itself**. Nothing found blocks it; three things have to be done around it: the TLS provider, the WebDAV
+`If-Match`, and the NAS's weak ETags and certificate (below).
 
-## WebDAV (local dav-server; the NAS is still to do)
+## WebDAV (a local dav-server, then the NAS)
 
 - OpenDAL's `webdav` service advertises **no conditional write**: `write_with_if_match`,
   `write_with_if_none_match` and `write_with_if_not_exists` are all `false`, and such a write returns
@@ -24,7 +25,23 @@ itself**. Nothing found blocks it; two things have to be done around it (TLS pro
 - So SyncKit sends the conditional `PUT` itself (one request: URL, auth, `If-Match` / `If-None-Match: *`,
   `412` → `Changed`) and uses OpenDAL for the rest — or contributes `write_with_if_match` to OpenDAL's
   webdav service upstream (the server side is plain RFC 7232).
-- **Still open:** the same probe against the NAS's own WebDAV (QNAP), once it is turned on.
+
+### The NAS (QNAP, Apache `mod_dav`, Basic auth, share `Public`)
+
+- **http (port 5000):** write, stat, list, delete work through OpenDAL; the same `Unsupported` for
+  conditional writes; the server enforces `If-Match` and `If-None-Match: *` (stale tag → `412`).
+- **Weak ETags right after a write.** Apache hands out a weak ETag (`W/"…"`) while a file is less than a
+  second old, and `If-Match` compares strongly, so a `PUT` with the **current** but weak tag gets `412`
+  as well. 2.5 s later the same file has a strong tag and `If-Match` with it gets `204`. So SyncKit must
+  not keep a weak tag as the revision it will write against: stat again once the file has settled (the
+  engine's next sync moment is seconds away anyway), or a `412` on a weak tag is checked by content
+  before it is treated as `Changed` — otherwise every quick second write would look like a conflict.
+- **https (port 5001) is refused:** the NAS serves QNAP's default self-signed certificate
+  (`CN=QNAP NAS`, no `corn` in it), which no validating client accepts. Options: a real certificate
+  (`tailscale cert` for the `ts.net` name, or Let's Encrypt on the NAS), or SyncKit pinning the NAS
+  certificate's fingerprint for that store. Until then a NAS over plain http sends the Basic login in the
+  clear — acceptable inside the home network or Tailscale only.
+- The spike's folders on the NAS were removed afterwards.
 
 ## A folder over UNC (`\\corn\Public\test`, SMB to the NAS) and on local NTFS
 
@@ -58,6 +75,6 @@ itself**. Nothing found blocks it; two things have to be done around it (TLS pro
 
 ## What the spike does not answer
 
-- The NAS's WebDAV (QNAP) — conditional headers, ETags, behaviour over Tailscale.
+- The NAS over Tailscale, and https with a real or pinned certificate.
 - Dropbox / Google Drive / OneDrive through OpenDAL (conditional writes, OAuth) — step 4 of the plan.
 - SMB from Android — no SMB service in OpenDAL 0.59.5.
