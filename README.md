@@ -6,4 +6,4 @@ and data classes, added to an app as an optional feature. Concept notes live in 
 
 ## Spikes
 
-- `spikes/opendal-probe` — does Apache OpenDAL fit as the store layer (WebDAV, a folder over UNC)?
+- `spikes/` — does Apache OpenDAL fit as the store layer (WebDAV, a folder over UNC, builds, size)? Results: `spikes/RESULTS.md`.

@@ -1,0 +1,22 @@
+[package]
+name = "opendal-probe"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+# Default features pull reqwest with rustls on aws-lc-rs (a C build that needs cmake/clang);
+# the apps use rustls on ring, so take the transport without a provider and install ring.
+opendal = { version = "0.59.5", default-features = false, features = [
+    "services-webdav", "services-fs", "executors-tokio", "auto-register-services",
+    "http-transport-reqwest-rustls-no-provider",
+] }
+opendal-http-transport-reqwest = { version = "0.59.5", default-features = false, features = ["rustls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time"] }
+# A WebDAV server in the same process, so the probe needs no server installed.
+dav-server = { version = "0.12", default-features = false, features = ["localfs"] }
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+# Raw HTTP, to ask the server directly what OpenDAL may not send.
+ureq = { version = "3", default-features = false }
