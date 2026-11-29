@@ -1,0 +1,92 @@
+# Working on SyncKit
+
+Instructions for coding agents (and people) changing this repository. `CLAUDE.md` adds what is specific
+to Claude Code.
+
+## The project
+
+SyncKit is a Rust library that gives the maintainer's Tauri apps (Book Reader, PswManager, later others)
+synchronisation between one person's devices **as an add-on**: stores (WebDAV and a network folder first,
+clouds as extras), sign-in, a background engine and merge rules for common kinds of data. The source of
+truth is [docs/spec.md](docs/spec.md). There is no library code yet; `spikes/` holds the probes the spec
+relies on, with results in [spikes/RESULTS.md](spikes/RESULTS.md).
+
+| Path | What |
+|---|---|
+| `docs/spec.md` | The specification (behaviour, interfaces, adoption steps, open questions) |
+| `spikes/opendal-probe` | Probes a store: `webdav-local`, `webdav <url>`, `fs <dir>` |
+| `spikes/size-probe` | What OpenDAL adds to a release binary |
+| `spikes/android-check` | `cargo check` of OpenDAL for `aarch64-linux-android` without the NDK |
+| `spikes/RESULTS.md` | What the spikes found |
+| `.cargo/config.toml` | clang for ring on Windows ARM64 |
+
+The library itself will be one crate, `synckit`, at the repository root, with a cargo feature per store
+(spec §3).
+
+## Principles that decide design questions
+
+- **An app is complete without SyncKit.** SyncKit only adds sync: it never takes over a main function or
+  the app's own data, and an app must build and work with it compiled out (spec §1, §7.4).
+- **SyncKit knows the shape of the data, not what the app does** — datasets and classes A–D (spec §6).
+- **NAS first, clouds as extras.** New stores are written only here, never inside an app.
+- **Nothing is silently lost:** no write over another device's unseen write, no overwrite of a file that
+  cannot be read, deletions are records.
+
+## Rules
+
+- **English** for everything in the repository: code, comments, docs, commit messages.
+- **Treat the repository as public** (it is meant to become one, like the apps): no real databases,
+  passwords, tokens, NAS addresses beyond the generic `corn` examples in the spike results, personal paths
+  or e-mail addresses in code, tests, docs or logs. Tests use made-up data and local servers.
+- **The spec changes with the code.** A change in behaviour or interface updates `docs/spec.md` in the
+  same branch; a finding from a probe goes into `spikes/RESULTS.md`.
+- **Released layouts are a contract.** File names and formats the apps have already put into stores
+  (spec §6.5) and keys they keep credentials under are never renamed or reshaped without a migration.
+- **Write like the surrounding code:** its naming, comment density and style. Doc comments say what a
+  function does for its caller in plain sentences.
+- **No formatters.** Neither `rustfmt` / `cargo fmt` nor Prettier, as in the apps. Keep each file's line
+  endings.
+- **Dependencies:** rustls on **ring** (never aws-lc-rs), the same TLS stack as the apps; a new
+  dependency is named in the change's summary with why it is needed.
+- Delete or overwrite files, branches, tags or data only after the maintainer confirms. Probes against
+  real servers work only inside a `synckit-spike-<millis>` folder they create and remove.
+
+## Workflow
+
+The repository is **local git** for now (no GitHub remote). Every change still goes through a branch;
+nothing is committed to `main` directly.
+
+1. **Sync:** switch to `main` (and `git pull --ff-only` once a remote exists). Uncommitted changes in the
+   checkout: stop and ask; never stash or discard them silently.
+2. **Branch** from `main`: `feat/…`, `fix/…`, `docs/…`, `spike/…`, `chore/…`.
+3. **Implement** on that branch, with tests where logic changes, and the spec updated.
+4. **Review** the branch diff for bugs against the spec, and fix what the review confirms.
+5. **Simplify:** a quality pass over the diff, with no change in behaviour.
+6. **Hand over:** a summary of the branch — what changed and why, how it was verified, anything breaking
+   for the apps. Once a GitHub remote exists this becomes a pull request against `main`.
+7. **Merging is the maintainer's call.** After their go-ahead: fast-forward `main` (`git merge
+   --ff-only`) and delete the merged branch.
+
+Spike branches (`spike/…`) hold throwaway probes: steps 4–5 are skipped for them, and that is said in the
+summary.
+
+## Building and testing
+
+```
+cd spikes/opendal-probe
+cargo build
+cargo run -- webdav-local                     # an in-process WebDAV server, no setup
+cargo run -- fs <dir>                         # a folder; a UNC path reaches the NAS over SMB
+cargo run -- webdav <url>                     # a real server: SYNCKIT_DAV_USER / SYNCKIT_DAV_PASS
+```
+
+- **Toolchain:** Rust (MSVC) and Visual Studio Build Tools with the C++ workload. For ARM64, also LLVM
+  (`winget install LLVM.LLVM`): ring compiles C with clang, and `.cargo/config.toml` points at
+  `C:/Program Files/LLVM`.
+- **UNC paths:** run probes with `\\host\share` paths from PowerShell. Git Bash turns `\\host\share` into
+  `\host\share`, which lands on the current drive.
+- **Android:** the NDK has no Windows-on-ARM64 build and ring needs its clang, so a full Android build
+  belongs in CI; locally, `cargo check --target aarch64-linux-android` works for code without ring
+  (`spikes/android-check`).
+- **Real servers are opt-in.** The maintainer sets the credentials in their own terminal and runs the
+  probe there; tests that need a server skip without its environment variables.
