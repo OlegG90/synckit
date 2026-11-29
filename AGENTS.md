@@ -5,7 +5,7 @@ to Claude Code.
 
 ## The project
 
-SyncKit is a Rust library that gives the maintainer's Tauri apps (Book Reader, PswManager, later others)
+SyncKit ([github.com/OlegG90/synckit](https://github.com/OlegG90/synckit), public, MIT) is a Rust library that gives the maintainer's Tauri apps (Book Reader, PswManager, later others)
 synchronisation between one person's devices **as an add-on**: stores (WebDAV and a network folder first,
 clouds as extras), sign-in, a background engine and merge rules for common kinds of data. The source of
 truth is [docs/spec.md](docs/spec.md). There is no library code yet; `spikes/` holds the probes the spec
@@ -35,9 +35,10 @@ The library itself will be one crate, `synckit`, at the repository root, with a 
 ## Rules
 
 - **English** for everything in the repository: code, comments, docs, commit messages.
-- **Treat the repository as public** (it is meant to become one, like the apps): no real databases,
-  passwords, tokens, NAS addresses beyond the generic `corn` examples in the spike results, personal paths
-  or e-mail addresses in code, tests, docs or logs. Tests use made-up data and local servers.
+- **The repository is public** ([OlegG90/synckit](https://github.com/OlegG90/synckit), MIT). Before every
+  commit and push, check each changed file for private data: no real databases, passwords, tokens, host
+  names or addresses of the maintainer's network (write `nas`, `\\nas\share`), personal paths or e-mail
+  addresses in code, tests, docs, logs, issues or PRs. Tests use made-up data and local servers.
 - **The spec changes with the code.** A change in behaviour or interface updates `docs/spec.md` in the
   same branch; a finding from a probe goes into `spikes/RESULTS.md`.
 - **Released layouts are a contract.** File names and formats the apps have already put into stores
@@ -53,22 +54,27 @@ The library itself will be one crate, `synckit`, at the repository root, with a 
 
 ## Workflow
 
-The repository is **local git** for now (no GitHub remote). Every change still goes through a branch;
-nothing is committed to `main` directly.
+Every change goes through a branch and a pull request; nothing is committed to `main` directly.
 
-1. **Sync:** switch to `main` (and `git pull --ff-only` once a remote exists). Uncommitted changes in the
-   checkout: stop and ask; never stash or discard them silently.
-2. **Branch** from `main`: `feat/…`, `fix/…`, `docs/…`, `spike/…`, `chore/…`.
+1. **Sync:** `git fetch`, switch to `main`, `git pull --ff-only`. Uncommitted changes in the checkout:
+   stop and ask; never stash or discard them silently.
+2. **Branch** from the updated `main`: `feat/…`, `fix/…`, `docs/…`, `spike/…`, `chore/…`, `ci/…`.
 3. **Implement** on that branch, with tests where logic changes, and the spec updated.
 4. **Review** the branch diff for bugs against the spec, and fix what the review confirms.
 5. **Simplify:** a quality pass over the diff, with no change in behaviour.
-6. **Hand over:** a summary of the branch — what changed and why, how it was verified, anything breaking
-   for the apps. Once a GitHub remote exists this becomes a pull request against `main`.
-7. **Merging is the maintainer's call.** After their go-ahead: fast-forward `main` (`git merge
-   --ff-only`) and delete the merged branch.
+6. **Pull request** against `main`: what changed and why, how it was verified (tests, probes against
+   which servers), and anything breaking for the apps (a changed interface, layout or credential key).
+7. **Merging is the maintainer's call.** Before anything that depends on a merge (a tag, deleting a
+   branch), check that `gh pr view <n> --json state` says `MERGED`. After the merge: sync `main` and
+   delete the branch, locally and on GitHub.
 
-Spike branches (`spike/…`) hold throwaway probes: steps 4–5 are skipped for them, and that is said in the
-summary.
+Spike branches (`spike/…`) hold throwaway probes: steps 4–5 are skipped for them, and the PR says so.
+
+## Versions
+
+Apps depend on SyncKit by git tag (`synckit = { git = "https://github.com/OlegG90/synckit", tag =
+"vX.Y.Z" }`), as they do on reader-core. Tags are cut from `main` only, after the merge; an app moves to a
+new tag in its own PR.
 
 ## Building and testing
 
