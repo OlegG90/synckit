@@ -100,9 +100,14 @@ the write (Google Drive). `ContentOnly`: a folder — SyncKit compares the conte
 |---|---|---|---|---|
 | **WebDAV** (`webdav`) | OpenDAL `webdav` for list / get / delete / stat; **SyncKit's own `PUT`** for writes | ETag | `Atomic` via `If-Match` / `If-None-Match: *`; `412` → `Changed` | OpenDAL's webdav refuses conditional writes (`Unsupported`); the server enforces them. Apache gives a **weak** ETag for a file under a second old: a weak tag is never kept as the revision to write against — SyncKit stats the file again once it has settled (≥ 1.5 s), and a `412` against a tag it could not strengthen is checked by content before it counts as `Changed` |
 | **Folder** (`folder`) | OpenDAL `fs` with `atomic_write_dir` (temp file + rename) | `Hash` | `ContentOnly`; `IfAbsent` native | A UNC path (`\\nas\share\…`) is SMB done by Windows. A replace refused because another program has the file open (`PermissionDenied`, os error 5) is `Busy`, not a permission problem |
-| **Dropbox** | OpenDAL `dropbox` + SyncKit OAuth | `rev` | `Atomic` (`update` mode) | conditional support in OpenDAL to be confirmed when the clouds move (§10, step 4) |
-| **Google Drive** | OpenDAL `gdrive` + SyncKit OAuth | `version` | `CheckThenWrite` | duplicate names: the oldest file wins |
-| **OneDrive** | OpenDAL `onedrive` + SyncKit OAuth | eTag | `Atomic` (`If-Match`) | a new refresh token on every refresh is kept; names with `"*:<>?|` get `_` |
+| **Dropbox** | Book Reader's client (ureq), moved as is; OpenDAL `dropbox` later, optional (§10, step 5) | `rev` | `Atomic` (`update` mode) | the conditional upload comes with PswManager's clouds (§10, step 4) |
+| **Google Drive** | Book Reader's client (ureq), moved as is; OpenDAL `gdrive` later, optional | `version` | `CheckThenWrite` | duplicate names: the oldest file wins |
+| **OneDrive** | Book Reader's client (ureq), moved as is; OpenDAL `onedrive` later, optional | eTag | `Atomic` (`If-Match`) | a new refresh token on every refresh is kept; names with `"*:<>?|` get `_` |
+
+**The clouds come from Book Reader first.** Its three clients already work on Windows and the phone; they
+move into SyncKit behind `Store` unchanged (ureq, rustls on ring) and SyncKit's OAuth replaces the app's.
+They write per-device files only, so they have no conditional writes yet; those come from PswManager's
+clients when its clouds move. Rebuilding the clouds on OpenDAL is a separate, optional step.
 | **Platform document** (`document`) | the app (§4.6) | `Hash` | `ContentOnly` | Android SAF; one file |
 
 SMB from Android is not supported (no SMB service in OpenDAL 0.59): the phone reaches the same NAS folder
@@ -394,18 +399,30 @@ kit.stop(Duration::from_secs(3));                      // push what is owed, at 
 
 ## 10. Adoption
 
-New stores are written only in SyncKit — the first app to get WebDAV moves to it.
+New stores are written only in SyncKit — the first app to get WebDAV moves to it. In the end SyncKit holds
+every store an app syncs with, the clouds included; how an app gets there depends on its shape.
 
 | Step | What | When |
 |---|---|---|
 | 0 | Spike: OpenDAL, the NAS's WebDAV, a UNC folder, builds, size | done (29.11.2026) |
-| 1 | This specification | now |
-| 2 | Book Reader: WebDAV and a folder through SyncKit; its engine and classes B, C, D become SyncKit's; its three clouds move over | WebDAV in Book Reader |
-| 3 | PswManager: WebDAV through SyncKit, class A with its KeePass merge as the hook; its clouds later | WebDAV in PswManager, after Book Reader |
-| 4 | Clouds through OpenDAL: confirm conditional writes, differences between the two apps' cloud code listed and settled first | when an app's cloud code has to change |
-| 5 | A new app uses SyncKit from its first day | a new app with sync |
+| 1 | This specification | done (29.11.2026) |
+| 2 | **Book Reader, all at once:** WebDAV and a folder through SyncKit; its engine and classes B, C, D become SyncKit's; **its three clouds move over as they are** (§4.2). KOSync stays the app's, as its own transport (§4.6) | WebDAV in Book Reader |
+| 3 | **PswManager, in parts:** WebDAV and a folder through SyncKit, class A with its KeePass merge as the hook. A database synced with a cloud keeps the app's own code for now | WebDAV in PswManager, after Book Reader |
+| 4 | **PswManager's clouds** move onto SyncKit's clients: the differences between the two apps' cloud code are listed and settled first (errors, retries, Drive duplicates, name escaping), and the conditional uploads class A needs are added | when PswManager's cloud code has to change |
+| 5 | Clouds rebuilt on OpenDAL — optional, only for a reason (a fix OpenDAL already has, less code); its conditional writes confirmed per cloud first | when there is a reason |
+| 6 | A new app uses SyncKit from its first day | a new app with sync |
 
-Each step keeps the app's released layout (§6.5), its credential keys (mapped, §7.2) and its tests green.
+Why the two apps differ:
+
+- **Book Reader sends every change to every connected store** (positions and books fan out). Moving its
+  engine without its clouds would leave two engines side by side — two outboxes, two sets of retries, two
+  statuses — so the engine and every store move together.
+- **PswManager syncs each database with one remote file.** A database on the NAS can go through SyncKit
+  while one in a cloud still uses the app's code; nothing is shared between the two paths. This
+  in-between state is deliberate: the password manager moves the smallest part first.
+
+Each step keeps the app's released layout (§6.5), its credential keys (mapped, §7.2 — no one signs in again)
+and its tests green.
 
 ## 11. Open questions
 
