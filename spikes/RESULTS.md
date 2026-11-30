@@ -76,5 +76,6 @@ itself**. Nothing found blocks it; three things have to be done around it: the T
 ## What the spike does not answer
 
 - The NAS over Tailscale, and https with a real or pinned certificate.
-- Dropbox / Google Drive / OneDrive through OpenDAL (conditional writes, OAuth) — step 4 of the plan.
+- Dropbox / Google Drive / OneDrive through OpenDAL (conditional writes, OAuth) — step 5 of the plan (spec §10); the clouds first move into SyncKit as
+  Book Reader's own clients.
 - SMB from Android — no SMB service in OpenDAL 0.59.5.
