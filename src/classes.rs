@@ -31,8 +31,9 @@ impl Layout {
     }
 
     /// Every device's file in a listing, in name order, then the legacy file
-    /// when it is there.
-    fn files(&self, listed: &[String]) -> Vec<String> {
+    /// when it is there. For a dataset whose files the app reads whole (a
+    /// class D file per device).
+    pub fn files(&self, listed: &[String]) -> Vec<String> {
         let mut names: Vec<String> = listed.iter().filter(|n| n.starts_with(&self.prefix) && n.ends_with(&self.suffix)).cloned().collect();
         names.sort();
         names.dedup();
