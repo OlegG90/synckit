@@ -10,7 +10,7 @@ use crate::error::{Kind, StoreError};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
-use std::io;
+use std::io::{self, Write};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -131,7 +131,7 @@ pub struct Dataset {
 }
 
 /// A store's state, for the app to show (spec §5.5).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "camelCase")]
 pub enum StoreState {
     /// Nothing ran for it yet, or its last job had nothing to do.
@@ -194,6 +194,16 @@ struct StateFile {
     device_id: String,
     #[serde(default, deserialize_with = "lenient_outbox")]
     outbox: Vec<Pending>,
+    /// The stores waiting for the person (a turned-down login, an untrusted
+    /// certificate), so a restart doesn't spend their jobs' tries again.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty", deserialize_with = "lenient_blocked")]
+    blocked: HashMap<String, StoreState>,
+}
+
+/// Reads the blocked stores, passing over a state this version does not know.
+fn lenient_blocked<'de, D: serde::Deserializer<'de>>(d: D) -> Result<HashMap<String, StoreState>, D::Error> {
+    let entries: HashMap<String, Value> = HashMap::deserialize(d)?;
+    Ok(entries.into_iter().filter_map(|(id, e)| Some((id, serde_json::from_value(e).ok()?))).filter(|(_, state)| blocks(state)).collect())
 }
 
 /// Reads the outbox, passing over entries this version does not know.
@@ -220,12 +230,15 @@ fn load(path: &Path) -> StateFile {
     std::fs::read(path).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default()
 }
 
-/// Writes the state file whole, through a temporary file and a rename, so a
-/// crash leaves the old one or the new one.
+/// Writes the state file whole, through a temporary file flushed to the disk
+/// and a rename, so a crash or a power cut leaves the old one or the new one.
 fn save(path: &Path, state: &StateFile) -> io::Result<()> {
     let bytes = serde_json::to_vec_pretty(state).map_err(io::Error::other)?;
     let temp = path.with_extension("json.tmp");
-    std::fs::write(&temp, bytes)?;
+    let mut file = std::fs::File::create(&temp)?;
+    file.write_all(&bytes)?;
+    file.sync_all()?;
+    drop(file);
     std::fs::rename(&temp, path)
 }
 
@@ -260,7 +273,9 @@ pub fn settle(outbox: &mut Vec<Pending>, tried: &Pending, result: &Result<(), St
         Ok(()) => {
             outbox.remove(i);
         }
-        Err(e) if e.kind == Kind::NotConnected => {
+        // Nothing to sync with, or a job no try can do (a programming
+        // error, reported through the store's state): never retried.
+        Err(e) if matches!(e.kind, Kind::NotConnected | Kind::Unsupported) => {
             outbox.remove(i);
         }
         // A full store is no fault of the job: it waits the longest wait,
@@ -318,8 +333,9 @@ struct Inner {
     stores: Mutex<HashMap<String, StoreState>>,
     /// Datasets to compare on the next round.
     reconcile: Mutex<HashSet<String>>,
-    /// Serialises rounds: the worker's and one the app runs itself.
-    round: Mutex<()>,
+    /// The jobs a round is running now: the worker's round and one the app
+    /// runs itself never take the same work, and never wait for each other.
+    running: Mutex<Vec<Job>>,
     woken: Mutex<bool>,
     bell: Condvar,
     stopping: AtomicBool,
@@ -346,6 +362,7 @@ impl Engine {
         let path = data_dir.join(STATE_FILE);
         let mut state = load(&path);
         state.version = STATE_VERSION;
+        let stores = state.blocked.clone();
         match device_id {
             Some(id) => state.device_id = id.to_string(),
             None if state.device_id.is_empty() => state.device_id = new_device_id(),
@@ -358,9 +375,9 @@ impl Engine {
             datasets,
             handler,
             state: Mutex::new(state),
-            stores: Mutex::new(HashMap::new()),
+            stores: Mutex::new(stores),
             reconcile: Mutex::new(reconcile),
-            round: Mutex::new(()),
+            running: Mutex::new(Vec::new()),
             woken: Mutex::new(false),
             bell: Condvar::new(),
             stopping: AtomicBool::new(false),
@@ -372,14 +389,31 @@ impl Engine {
         self.0.state.lock().unwrap().device_id.clone()
     }
 
-    /// Changes the outbox and saves it, in one step.
-    fn update<T>(&self, change: impl FnOnce(&mut Vec<Pending>) -> T) -> T {
+    /// Changes the outbox and saves it, in one step. The change holds in
+    /// memory even when the file could not be written; the error says so.
+    fn update<T>(&self, change: impl FnOnce(&mut Vec<Pending>) -> T) -> io::Result<T> {
         let mut state = self.0.state.lock().unwrap();
         let result = change(&mut state.outbox);
-        if let Err(e) = save(&self.0.path, &state) {
-            eprintln!("synckit: the state file could not be saved: {e}");
+        save(&self.0.path, &state).map(|()| result)
+    }
+
+    /// The same, for the engine's own changes: a failed write is logged, and
+    /// the next change writes the file again.
+    fn update_logged<T>(&self, change: impl FnOnce(&mut Vec<Pending>) -> T) -> Option<T> {
+        self.update(change).map_err(|e| eprintln!("synckit: the state file could not be saved: {e}")).ok()
+    }
+
+    /// Keeps the stores waiting for the person in the state file.
+    fn keep_blocks(&self) {
+        let blocked: HashMap<String, StoreState> =
+            self.0.stores.lock().unwrap().iter().filter(|(_, state)| blocks(state)).map(|(id, state)| (id.clone(), state.clone())).collect();
+        let mut state = self.0.state.lock().unwrap();
+        if state.blocked != blocked {
+            state.blocked = blocked;
+            if let Err(e) = save(&self.0.path, &state) {
+                eprintln!("synckit: the state file could not be saved: {e}");
+            }
         }
-        result
     }
 
     /// The jobs waiting, for the app to show what is pending.
@@ -388,9 +422,12 @@ impl Engine {
     }
 
     /// Queues jobs (the same work waiting is replaced) and wakes the worker.
-    pub fn queue(&self, jobs: impl IntoIterator<Item = Job>) {
-        self.update(|outbox| jobs.into_iter().for_each(|job| queue(outbox, job, 0)));
+    /// An error means `synckit.json` could not be written: the jobs wait in
+    /// memory, but would not survive a restart.
+    pub fn queue(&self, jobs: impl IntoIterator<Item = Job>) -> io::Result<()> {
+        let saved = self.update(|outbox| jobs.into_iter().for_each(|job| queue(outbox, job, 0)));
         self.wake();
+        saved
     }
 
     /// Something changed in a dataset: a push to every store it goes to, once
@@ -399,7 +436,7 @@ impl Engine {
         let settle = self.dataset(dataset).map_or(0, |d| d.settle.as_millis() as u64);
         let due = now_ms() + settle;
         let stores = self.0.handler.stores(dataset);
-        self.update(|outbox| {
+        self.update_logged(|outbox| {
             for store in stores {
                 let job = Job { dataset: dataset.into(), action: Action::Push, key: key.map(str::to_string), store: Some(store), payload: payload.clone() };
                 queue(outbox, job, due);
@@ -419,13 +456,15 @@ impl Engine {
     pub fn sync_now(&self) {
         self.0.reconcile.lock().unwrap().extend(self.0.datasets.iter().map(|d| d.name.to_string()));
         self.0.stores.lock().unwrap().retain(|_, state| !blocks(state));
-        self.update(|outbox| outbox.iter_mut().for_each(|p| p.not_before = 0));
+        self.keep_blocks();
+        self.update_logged(|outbox| outbox.iter_mut().for_each(|p| p.not_before = 0));
         self.wake();
     }
 
     /// A store was signed in or set up again: its jobs may run.
     pub fn unblock(&self, store: &str) {
         self.0.stores.lock().unwrap().remove(store);
+        self.keep_blocks();
         self.wake();
     }
 
@@ -441,7 +480,8 @@ impl Engine {
     }
 
     /// Runs the due jobs `pick` chooses, in the caller's thread: an app that
-    /// is closing waits for what it owes.
+    /// is closing waits for what it owes. It never waits for the worker's
+    /// round; a job the worker is running already is left to it.
     pub fn run_now(&self, pick: impl Fn(&Job) -> bool) {
         self.round(now_ms(), pick);
     }
@@ -481,40 +521,71 @@ impl Engine {
         self.0.stores.lock().unwrap().iter().filter(|(_, state)| blocks(state)).map(|(id, _)| id.clone()).collect()
     }
 
+    /// Takes the jobs that may run at `now` and that `pick` chooses, leaving
+    /// out work another round is running.
+    fn claim(&self, now: u64, pick: &impl Fn(&Job) -> bool) -> Vec<Pending> {
+        let files_allowed = self.files_allowed(pick);
+        let blocked = self.blocked();
+        let mut running = self.0.running.lock().unwrap();
+        let due: Vec<Pending> = self
+            .0
+            .state
+            .lock()
+            .unwrap()
+            .outbox
+            .iter()
+            .filter(|p| self.runnable(p, now, files_allowed, &blocked) && pick(&p.job) && !running.iter().any(|r| r.same_work(&p.job)))
+            .cloned()
+            .collect();
+        running.extend(due.iter().map(|p| p.job.clone()));
+        due
+    }
+
     /// Runs every job that may run at `now` and that `pick` chooses, once, and
     /// records the outcomes in one write. A job that panics counts as failed,
-    /// so one bad job never stops the engine. Once a store says it is full,
+    /// so one bad job never stops the engine. A store that turns its login
+    /// down holds its other jobs from then on; once a store says it is full,
     /// that round's other file jobs for it wait with it.
     fn round(&self, now: u64, pick: impl Fn(&Job) -> bool) {
-        let _round = self.0.round.lock().unwrap_or_else(|e| e.into_inner());
-        let files_allowed = self.files_allowed(&pick);
-        let blocked = self.blocked();
-        let due: Vec<Pending> =
-            self.0.state.lock().unwrap().outbox.iter().filter(|p| self.runnable(p, now, files_allowed, &blocked) && pick(&p.job)).cloned().collect();
+        let due = self.claim(now, &pick);
         if due.is_empty() {
             return;
         }
         let mut results = Vec::new();
-        let mut full: HashSet<Option<String>> = HashSet::new();
-        for tried in due {
-            let skip = self.moves_files(&tried.job) && full.contains(&tried.job.store);
+        let mut full: HashSet<String> = HashSet::new();
+        for tried in &due {
+            if tried.job.store.as_ref().is_some_and(|s| blocks(&self.store_state(s))) {
+                continue;
+            }
+            let skip = self.moves_files(&tried.job) && tried.job.store.as_ref().is_some_and(|s| full.contains(s));
             let result = if skip {
                 Err(StoreError::new(Kind::Full, "The store is full."))
             } else {
                 catch_unwind(AssertUnwindSafe(|| self.0.handler.run(&tried.job)))
                     .unwrap_or_else(|_| Err(StoreError::new(Kind::Http { status: 0 }, "The job failed unexpectedly.")))
             };
-            if matches!(&result, Err(e) if e.kind == Kind::Full) {
-                full.insert(tried.job.store.clone());
+            if let (Err(e), Some(store)) = (&result, &tried.job.store) {
+                if e.kind == Kind::Full {
+                    full.insert(store.clone());
+                }
             }
             if !skip {
                 self.note(&tried.job, &result, now);
             }
-            results.push((tried, result));
+            results.push((tried.clone(), result));
         }
-        self.update(|outbox| results.iter().for_each(|(tried, result)| settle(outbox, tried, result, now)));
+        self.update_logged(|outbox| results.iter().for_each(|(tried, result)| settle(outbox, tried, result, now)));
+        let mut running = self.0.running.lock().unwrap();
+        for tried in &due {
+            if let Some(i) = running.iter().position(|r| *r == tried.job) {
+                running.remove(i);
+            }
+        }
+        drop(running);
         let ran: Vec<_> = results.into_iter().map(|(p, r)| (p.job, r)).collect();
-        self.0.handler.ran(&ran);
+        if !ran.is_empty() {
+            self.0.handler.ran(&ran);
+        }
     }
 
     /// Updates the store's state after a job, and tells the app when it changed.
@@ -524,8 +595,12 @@ impl Engine {
         let before = stores.get(store).cloned().unwrap_or(StoreState::Unknown);
         let Some(after) = state_after(result, now, &before) else { return };
         let changed = std::mem::discriminant(&before) != std::mem::discriminant(&after) || !matches!(after, StoreState::Idle { .. });
+        let block_changed = blocks(&before) != blocks(&after);
         stores.insert(store.clone(), after.clone());
         drop(stores);
+        if block_changed {
+            self.keep_blocks();
+        }
         if changed {
             self.0.handler.event(Event::Store { id: store.clone(), state: after });
         }
@@ -547,7 +622,7 @@ impl Engine {
             last.insert(dataset.name, now);
             let jobs = catch_unwind(AssertUnwindSafe(|| self.0.handler.reconcile(dataset.name))).unwrap_or_default();
             if !jobs.is_empty() {
-                self.update(|outbox| jobs.into_iter().for_each(|job| queue_once(outbox, job)));
+                self.update_logged(|outbox| jobs.into_iter().for_each(|job| queue_once(outbox, job)));
             }
         }
     }
@@ -744,9 +819,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let script = Script::new(|_| Err(StoreError::new(Kind::SignIn, "sign in again")));
         let engine = engine(dir.path(), script.clone());
-        engine.queue([push("dropbox", "fp")]);
+        engine.queue([push("dropbox", "fp")]).unwrap();
         engine.round(now_ms(), |_| true);
-        engine.update(|outbox| outbox[0].not_before = 0);
+        engine.update(|outbox| outbox[0].not_before = 0).unwrap();
         engine.round(now_ms(), |_| true);
         assert_eq!(script.ran.lock().unwrap().len(), 1, "blocked until the person acts");
         assert!(matches!(script.events.lock().unwrap()[0], Event::Store { ref id, state: StoreState::SignIn { .. } } if id == "dropbox"));
@@ -761,7 +836,7 @@ mod tests {
         let script = Script::new(|_| Ok(()));
         script.files.store(false, Ordering::SeqCst);
         let engine = engine(dir.path(), script.clone());
-        engine.queue([Job::new("files", Action::Upload).key("fp").store("dropbox"), push("dropbox", "fp")]);
+        engine.queue([Job::new("files", Action::Upload).key("fp").store("dropbox"), push("dropbox", "fp")]).unwrap();
         engine.round(now_ms(), |_| true);
         let left = engine.outbox();
         assert_eq!((left.len(), left[0].attempts), (1, 0), "the position went, the file waits");
@@ -775,10 +850,87 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let script = Script::new(|_| Err(StoreError::new(Kind::Full, "full")));
         let engine = engine(dir.path(), script.clone());
-        engine.queue([Job::new("files", Action::Upload).key("a").store("dropbox"), Job::new("files", Action::Upload).key("b").store("dropbox")]);
+        engine.queue([Job::new("files", Action::Upload).key("a").store("dropbox"), Job::new("files", Action::Upload).key("b").store("dropbox")]).unwrap();
         engine.round(now_ms(), |_| true);
         assert_eq!(script.ran.lock().unwrap().len(), 1, "the second file was not sent to be refused");
         assert!(engine.outbox().iter().all(|p| p.full));
+    }
+
+    #[test]
+    fn a_block_lasts_through_a_restart_and_holds_the_rounds_other_jobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = Script::new(|_| Err(StoreError::new(Kind::SignIn, "sign in again")));
+        let engine = engine(dir.path(), script.clone());
+        engine.queue([push("dropbox", "a"), push("dropbox", "b")]).unwrap();
+        engine.round(now_ms(), |_| true);
+        assert_eq!(script.ran.lock().unwrap().len(), 1, "the second job waits with the store");
+        assert!(engine.outbox().iter().all(|p| p.attempts <= 1));
+        let again = Engine::open(dir.path(), Some("pc"), datasets(), script.clone()).unwrap();
+        assert!(matches!(again.store_state("dropbox"), StoreState::SignIn { .. }));
+        again.unblock("dropbox");
+        let third = Engine::open(dir.path(), Some("pc"), datasets(), script).unwrap();
+        assert_eq!(third.store_state("dropbox"), StoreState::Unknown);
+    }
+
+    #[test]
+    fn a_full_store_never_holds_jobs_spread_over_the_stores() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = Script::new(|_| Err(StoreError::new(Kind::Full, "full")));
+        let engine = engine(dir.path(), script.clone());
+        engine.queue([Job::new("files", Action::Upload).key("a"), Job::new("files", Action::Upload).key("b")]).unwrap();
+        engine.round(now_ms(), |_| true);
+        assert_eq!(script.ran.lock().unwrap().len(), 2, "the app knows which store was full, not the engine");
+    }
+
+    #[test]
+    fn a_job_no_try_can_do_is_never_retried() {
+        let mut outbox = Vec::new();
+        queue(&mut outbox, push("dropbox", "fp"), 0);
+        let tried = outbox[0].clone();
+        settle(&mut outbox, &tried, &Err(StoreError::new(Kind::Unsupported, "no")), 0);
+        assert!(outbox.is_empty());
+    }
+
+    /// A handler whose uploads wait for a gate, as a big file takes time.
+    struct Gated {
+        gate: Arc<Mutex<()>>,
+        ran: Mutex<Vec<Job>>,
+    }
+
+    impl Handler for Gated {
+        fn run(&self, job: &Job) -> Result<(), StoreError> {
+            self.ran.lock().unwrap().push(job.clone());
+            if job.action == Action::Upload {
+                drop(self.gate.lock().unwrap());
+            }
+            Ok(())
+        }
+        fn stores(&self, _dataset: &str) -> Vec<String> {
+            Vec::new()
+        }
+    }
+
+    #[test]
+    fn the_apps_own_round_never_waits_for_the_workers() {
+        let dir = tempfile::tempdir().unwrap();
+        let gate = Arc::new(Mutex::new(()));
+        let held = gate.lock().unwrap();
+        let handler = Arc::new(Gated { gate: gate.clone(), ran: Mutex::default() });
+        let engine = Engine::open(dir.path(), Some("pc"), datasets(), handler.clone()).unwrap();
+        engine.queue([Job::new("files", Action::Upload).key("big").store("dropbox")]).unwrap();
+        let worker = engine.clone();
+        let busy = std::thread::spawn(move || worker.round(now_ms(), |_| true));
+        while handler.ran.lock().unwrap().is_empty() {
+            std::thread::yield_now();
+        }
+        engine.queue([push("kosync", "fp")]).unwrap();
+        engine.run_now(|job| job.action == Action::Push);
+        assert_eq!(engine.outbox().len(), 1, "the position went while the upload still runs");
+        engine.run_now(|_| true);
+        assert_eq!(handler.ran.lock().unwrap().len(), 2, "the upload running in the worker is not taken twice");
+        drop(held);
+        busy.join().unwrap();
+        assert!(engine.outbox().is_empty());
     }
 
     #[test]
@@ -788,7 +940,7 @@ mod tests {
         let engine = engine(dir.path(), script);
         let mut last = HashMap::new();
         engine.reconcile(now_ms(), &mut last);
-        engine.update(|outbox| outbox[0].attempts = 4);
+        engine.update(|outbox| outbox[0].attempts = 4).unwrap();
         engine.request_reconcile("files");
         engine.reconcile(now_ms(), &mut last);
         let outbox = engine.outbox();

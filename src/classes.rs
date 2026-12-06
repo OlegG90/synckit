@@ -9,6 +9,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
 
+/// The largest records file read (spec §8): a bigger one is not a dataset's.
+pub const MAX_RECORDS_BYTES: u64 = 16 * 1024 * 1024;
+
 /// Where a dataset's files are: `<prefix><device id><suffix>` per device, and
 /// a legacy shared file earlier versions of the app wrote, read and never
 /// written.
@@ -122,17 +125,34 @@ impl<R: Serialize + for<'de> Deserialize<'de>> Format<R> for Json {
     }
 }
 
+/// Reads a records file: a file the listing says is too big is not read, and
+/// one that turns out too big is not parsed (spec §8); both are `Data`.
+fn read_records(store: &dyn Store, name: &str, listed_size: u64) -> Result<Vec<u8>, StoreError> {
+    let too_big = || StoreError::data(format!("{name} in {} is too big to be a records file", store.label()));
+    if listed_size > MAX_RECORDS_BYTES {
+        return Err(too_big());
+    }
+    let (bytes, _) = store.get(name)?;
+    if bytes.len() as u64 > MAX_RECORDS_BYTES {
+        return Err(too_big());
+    }
+    Ok(bytes)
+}
+
 /// Every device's records of a dataset, or `None` when no device ever wrote
-/// one. A file that is not the dataset's (another device's broken file) is
-/// passed over, so it never stops the rest; a store that can't be read fails.
+/// one. A file that is not the dataset's (another device's broken or
+/// oversized file) is passed over, so it never stops the rest; a store that
+/// can't be read fails.
 fn all<R>(store: &dyn Store, layout: &Layout, format: &dyn Format<R>) -> Result<Option<Vec<R>>, StoreError> {
-    let listed: Vec<String> = store.list("")?.into_iter().map(|e| e.name).collect();
+    let listing = store.list("")?;
+    let listed: Vec<String> = listing.iter().map(|e| e.name.clone()).collect();
     let mut found: Option<Vec<R>> = None;
     for name in layout.files(&listed) {
-        let bytes = match store.get(&name) {
-            Ok((bytes, _)) => bytes,
-            // Gone between the listing and the read.
-            Err(e) if e.kind == Kind::NotFound => continue,
+        let size = listing.iter().find(|e| e.name == name).map_or(0, |e| e.size);
+        let bytes = match read_records(store, &name, size) {
+            Ok(bytes) => bytes,
+            // Gone between the listing and the read, or not the dataset's.
+            Err(e) if matches!(e.kind, Kind::NotFound | Kind::Data) => continue,
             Err(e) => return Err(e),
         };
         if let Ok(records) = format.parse(&bytes) {
@@ -180,11 +200,13 @@ pub fn write_own<R>(store: &dyn Store, layout: &Layout, device: &str, format: &d
 }
 
 /// This device's own members, read back from the store. A missing file is an
-/// empty set; a broken one too (it is written whole again). A store that
-/// can't be read fails, so a write never drops what the file held.
+/// empty set. A broken one is `Data` and a store that can't be read fails,
+/// so a write never drops what the file held: an app that would rather start
+/// the file over says so by handling `Data`.
 pub fn own_members(store: &dyn Store, layout: &Layout, device: &str, format: &dyn Format<Member>) -> Result<Vec<Member>, StoreError> {
-    match store.get(&layout.own(device)) {
-        Ok((bytes, _)) => Ok(format.parse(&bytes).unwrap_or_default()),
+    let name = layout.own(device);
+    match read_records(store, &name, 0) {
+        Ok(bytes) => format.parse(&bytes).map_err(|e| StoreError::data(format!("{name} in {} is broken: {e}", store.label()))),
         Err(e) if e.kind == Kind::NotFound => Ok(Vec::new()),
         Err(e) => Err(e),
     }
@@ -248,6 +270,10 @@ mod tests {
         assert!(!merged["x"].present());
         assert!(merged["y"].present());
         assert_eq!(own_members(&store, &layout, "pc", &Json).unwrap().len(), 2, "recording keeps the rest");
+        // A broken own file is never written over.
+        store.put("books-tablet.json", b"not json", Precondition::None).unwrap();
+        assert_eq!(record_member(&store, &layout, "tablet", &Json, member("z", 1, None, "tablet")).unwrap_err().kind, Kind::Data);
+        assert_eq!(store.get("books-tablet.json").unwrap().0, b"not json");
         // Added again after the removal: back.
         record_member(&store, &layout, "pc", &Json, member("x", 30, None, "pc")).unwrap();
         assert!(members(&store, &layout, &Json).unwrap().unwrap()["x"].present());
@@ -258,6 +284,16 @@ mod tests {
         let layout = Layout { prefix: "positions-".into(), suffix: ".json".into(), legacy: Some("sync-state.json".into()) };
         let listed = ["sync-state.json", "positions-b.json", "book-x.epub", "positions-a.json"].map(String::from);
         assert_eq!(layout.files(&listed), ["positions-a.json", "positions-b.json", "sync-state.json"]);
+    }
+
+    #[test]
+    fn an_oversized_file_is_passed_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Folder::new(dir.path()).unwrap();
+        let layout = Layout::of("positions");
+        write_own(&store, &layout, "pc", &Json, &[register("a", 100, "pc")]).unwrap();
+        store.put("positions-huge.json", &vec![b' '; MAX_RECORDS_BYTES as usize + 1], Precondition::None).unwrap();
+        assert_eq!(registers(&store, &layout, &Json).unwrap().unwrap().len(), 1);
     }
 
     #[test]

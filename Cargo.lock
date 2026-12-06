@@ -1051,6 +1051,7 @@ dependencies = [
  "ctor",
  "opendal-core",
  "opendal-http-transport-reqwest",
+ "opendal-layer-timeout",
  "opendal-service-fs",
  "opendal-service-webdav",
 ]
@@ -1092,6 +1093,16 @@ dependencies = [
  "http-body",
  "opendal-core",
  "reqwest",
+]
+
+[[package]]
+name = "opendal-layer-timeout"
+version = "0.59.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "afffa0cf8a6690b3b44cc510816ba675638eb236699a7d449e44ac3344bafd36"
+dependencies = [
+ "opendal-core",
+ "tokio",
 ]
 
 [[package]]

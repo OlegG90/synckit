@@ -8,13 +8,17 @@ use crate::http;
 use crate::platform::Platform;
 use crate::secret::Secret;
 use std::collections::HashMap;
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 /// How long a loopback sign-in waits for the browser to come back.
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(300);
+/// How long one connection to the loopback address may take to say what it wants.
+const CONNECTION_TIME: Duration = Duration::from_secs(5);
+/// The most of a request's first line read.
+const REQUEST_LINE_BYTES: usize = 8 * 1024;
 /// How long a scheme sign-in (a phone) waits for its answer.
 const SCHEME_WAIT_MS: u64 = 15 * 60 * 1000;
 /// How long a sign-in keeps trading its code while the network is out of
@@ -116,12 +120,13 @@ impl Provider {
 
     /// Trades a refresh token for an access token, how long it lives, and the
     /// new refresh token when the provider hands one out with every refresh.
-    pub(crate) fn refresh(&self, refresh: &str) -> Result<(String, u64, Option<String>), StoreError> {
-        let body = self.post(&self.token_form(&[("grant_type", "refresh_token"), ("refresh_token", refresh)]))?;
+    pub(crate) fn refresh(&self, refresh: &str) -> Result<(Secret, u64, Option<Secret>), StoreError> {
+        let form = zeroize::Zeroizing::new(self.token_form(&[("grant_type", "refresh_token"), ("refresh_token", refresh)]));
+        let body = zeroize::Zeroizing::new(self.post(&form)?);
         let tokens = token_json(&body, self.label)?;
-        let access = access_from(&tokens, self.label)?;
+        let access = Secret::new(access_from(&tokens, self.label)?);
         let lives = tokens["expires_in"].as_u64().unwrap_or(3600);
-        let rotated = tokens["refresh_token"].as_str().filter(|fresh| *fresh != refresh).map(str::to_string);
+        let rotated = tokens["refresh_token"].as_str().filter(|fresh| *fresh != refresh).map(Secret::new);
         Ok((access, lives, rotated))
     }
 
@@ -130,8 +135,8 @@ impl Provider {
     /// come back without a new refresh token; the kept one goes on then.
     fn exchange(&self, code: &str, verifier: &str, kept: Option<Secret>) -> Result<Secret, StoreError> {
         let redirect = self.redirect.uri();
-        let form = self.token_form(&[("grant_type", "authorization_code"), ("code", code), ("code_verifier", verifier), ("redirect_uri", &redirect)]);
-        let body = retry_offline(|| self.post(&form), CODE_TRADE_WAIT, CODE_TRADE_PAUSE)?;
+        let form = zeroize::Zeroizing::new(self.token_form(&[("grant_type", "authorization_code"), ("code", code), ("code_verifier", verifier), ("redirect_uri", &redirect)]));
+        let body = zeroize::Zeroizing::new(retry_offline(|| self.post(&form), CODE_TRADE_WAIT, CODE_TRADE_PAUSE)?);
         let tokens = token_json(&body, self.label)?;
         access_from(&tokens, self.label)?;
         match tokens["refresh_token"].as_str() {
@@ -305,7 +310,8 @@ fn wait_for_code(listener: Loopback, state: &str, label: &str) -> Result<String,
     loop {
         for socket in &listener.0 {
             if let Ok((stream, _)) = socket.accept() {
-                if let Some(answer) = read_answer(stream, state, label) {
+                let deadline = (Instant::now() + CONNECTION_TIME).min(start + LOGIN_TIMEOUT);
+                if let Some(answer) = read_answer(stream, state, label, deadline) {
                     return answer;
                 }
             }
@@ -330,17 +336,35 @@ pub(crate) fn code_in_answer(answer: &str, state: &str, label: &str) -> Result<S
     query.get("code").cloned().ok_or_else(|| sign_in("login: the browser sent no code"))
 }
 
-/// Reads one request (at most 8 KiB of its first line, within a second) and,
+/// Reads the first line of a request: at most `REQUEST_LINE_BYTES`, and all
+/// of it by `deadline`, however slowly the bytes come; `None` otherwise. The
+/// request is read in chunks, so the headers that came with the line are
+/// taken too and the reply isn't cut off by unread bytes.
+fn request_line(stream: &TcpStream, deadline: Instant) -> Option<String> {
+    use std::io::Read;
+    let mut read = Vec::new();
+    let mut chunk = [0u8; 1024];
+    while read.len() < REQUEST_LINE_BYTES && !read.contains(&b'\n') {
+        let left = deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero())?;
+        stream.set_read_timeout(Some(left)).ok()?;
+        match (&*stream).read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => read.extend_from_slice(&chunk[..n]),
+            Err(_) => return None,
+        }
+    }
+    let line = read.split(|b| *b == b'\n').next().unwrap_or_default();
+    String::from_utf8(line[..line.len().min(REQUEST_LINE_BYTES)].to_vec()).ok()
+}
+
+/// Reads one request (at most 8 KiB of its first line, within 5 s) and,
 /// when it carries this sign-in's `state`, the code or the refusal in it; the
 /// tab is told how it went. Anything else gets a 404 and `None`.
-fn read_answer(stream: TcpStream, state: &str, label: &str) -> Option<Result<String, StoreError>> {
-    use std::io::Read;
+fn read_answer(stream: TcpStream, state: &str, label: &str, deadline: Instant) -> Option<Result<String, StoreError>> {
     // The accepted socket may inherit the listener's non-blocking mode (it
     // does on Windows), and the request bytes may not have arrived yet.
     stream.set_nonblocking(false).ok()?;
-    stream.set_read_timeout(Some(Duration::from_secs(1))).ok()?;
-    let mut first = String::new();
-    BufReader::new((&stream).take(8 * 1024)).read_line(&mut first).ok()?;
+    let first = request_line(&stream, deadline)?;
     let answer = first.split_whitespace().nth(1).map(|target| format!("http://localhost{target}"));
     let Some(answer) = answer.filter(|a| state_of(a).as_deref() == Some(state)) else {
         respond(&stream, "404 Not Found", "Not found.");
@@ -446,6 +470,26 @@ mod tests {
         });
         assert_eq!(wait_for_code(Loopback(vec![socket]), "s1", "Cloud").unwrap(), "abc");
         browser.join().unwrap();
+    }
+
+    #[test]
+    fn a_connection_that_drips_its_request_is_cut_off() {
+        let socket = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = socket.local_addr().unwrap().port();
+        let drip = std::thread::spawn(move || {
+            let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            for _ in 0..40 {
+                if stream.write_all(b"G").is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
+        let (stream, _) = socket.accept().unwrap();
+        let started = Instant::now();
+        assert!(read_answer(stream, "s1", "Cloud", Instant::now() + Duration::from_millis(200)).is_none());
+        assert!(started.elapsed() < Duration::from_millis(600), "the deadline holds however slowly bytes come");
+        drip.join().unwrap();
     }
 
     #[test]

@@ -6,6 +6,7 @@
 use crate::error::StoreError;
 use std::future::Future;
 use std::sync::OnceLock;
+use std::time::Duration;
 use tokio::runtime::Runtime;
 
 /// The runtime, made on first use: one worker thread is plenty for a few
@@ -35,12 +36,23 @@ fn install_tls() {
     opendal_http_transport_reqwest::install_default();
 }
 
+/// The longest a call may take in all, a last guard behind the stores' own
+/// time limits: a caller never waits for good.
+const CALL_LIMIT: Duration = Duration::from_secs(30 * 60);
+
 /// Runs a future on SyncKit's runtime and waits for its answer. A future that
-/// panics is a failure of the call, never of the caller.
+/// panics is a failure of the call, never of the caller; one that outlives
+/// `CALL_LIMIT` is dropped and fails as offline.
 pub(crate) fn run<T: Send + 'static>(future: impl Future<Output = Result<T, StoreError>> + Send + 'static) -> Result<T, StoreError> {
+    run_within(future, CALL_LIMIT)
+}
+
+/// `run`, with the limit given.
+fn run_within<T: Send + 'static>(future: impl Future<Output = Result<T, StoreError>> + Send + 'static, limit: Duration) -> Result<T, StoreError> {
     let (answer, wait) = std::sync::mpsc::channel();
     runtime().spawn(async move {
-        let _ = answer.send(future.await);
+        let answered = tokio::time::timeout(limit, future).await.unwrap_or_else(|_| Err(StoreError::offline("The store took too long to answer.")));
+        let _ = answer.send(answered);
     });
     wait.recv().unwrap_or_else(|_| Err(StoreError::new(crate::Kind::Http { status: 0 }, "The store's request broke off.")))
 }
@@ -54,6 +66,12 @@ mod tests {
         assert_eq!(run(async { Ok(1) }), Ok(1));
         let outer = tokio::runtime::Builder::new_current_thread().build().unwrap();
         assert_eq!(outer.block_on(async { run(async { Ok(2) }) }), Ok(2));
+    }
+
+    #[test]
+    fn a_call_that_never_ends_fails_as_offline() {
+        let stuck = run_within::<()>(std::future::pending(), Duration::from_millis(50));
+        assert_eq!(stuck.unwrap_err().kind, crate::Kind::Offline);
     }
 
     #[test]

@@ -6,7 +6,7 @@ use crate::error::StoreError;
 use crate::http;
 use crate::oauth::Provider;
 use crate::platform::Platform;
-use crate::store::{Caps, Conditional, Entry, Precondition, Quota, Revision, Store};
+use crate::store::{self, Caps, Conditional, Entry, Precondition, Quota, Revision, Store};
 use std::sync::Arc;
 
 const LABEL: &str = "Dropbox";
@@ -43,7 +43,7 @@ impl Dropbox {
     fn call(&self, url: &str, arg: Option<&serde_json::Value>, content_type: Option<&str>, body: &[u8]) -> Result<http::Reply, StoreError> {
         let bearer = self.login.bearer()?;
         let arg = arg.map(serde_json::Value::to_string);
-        let mut headers = vec![("Authorization", bearer.as_str())];
+        let mut headers = vec![("Authorization", bearer.expose())];
         if let Some(content_type) = content_type {
             headers.push(("Content-Type", content_type));
         }
@@ -109,6 +109,7 @@ impl Store for Dropbox {
                         entries.push(Entry { name: name.to_string(), revision: None, size: entry["size"].as_u64().unwrap_or(0) });
                     }
                 }
+                store::bounded(&entries, LABEL)?;
                 if page["has_more"] != true {
                     return Ok(entries);
                 }
@@ -121,7 +122,9 @@ impl Store for Dropbox {
 
     fn get(&self, path: &str) -> Result<(Vec<u8>, Revision), StoreError> {
         let arg = serde_json::json!({ "path": path_of(path) });
-        let reply = self.login.settle(self.call("https://content.dropboxapi.com/2/files/download", Some(&arg), None, &[]))?;
+        let bearer = self.login.bearer()?;
+        let headers = [("Authorization", bearer.expose()), ("Dropbox-API-Arg", &arg.to_string())];
+        let reply = self.login.settle(http::send_file("POST", "https://content.dropboxapi.com/2/files/download", &headers, &[]))?;
         match reply.status {
             200 => {
                 let revision = Revision::of_content(&reply.body);

@@ -31,12 +31,12 @@ mod runtime;
 #[cfg(feature = "webdav")]
 mod webdav;
 
-pub use classes::{download_blob, members, own_members, record_member, registers, write_own, Format, Json, Layout, Member, Register};
+pub use classes::{download_blob, members, own_members, record_member, registers, write_own, Format, Json, Layout, Member, Register, MAX_RECORDS_BYTES};
 pub use engine::{now_ms, Action, Dataset, Engine, Event, Handler, Job, Pending, StoreState, MAX_ATTEMPTS, STATE_FILE};
 pub use error::{Kind, StoreError};
 pub use platform::{Network, Platform};
 pub use secret::Secret;
-pub use store::{sha256_hex, Caps, Conditional, Entry, Precondition, Quota, Revision, Store};
+pub use store::{sha256_hex, Caps, MAX_LISTING, Conditional, Entry, Precondition, Quota, Revision, Store};
 
 #[cfg(any(feature = "dropbox", feature = "gdrive", feature = "onedrive"))]
 pub use cloud::{Cloud, CloudSetup, Login};

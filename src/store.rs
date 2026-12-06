@@ -112,6 +112,19 @@ pub trait Store: Send + Sync {
     fn quota(&self) -> Result<Option<Quota>, StoreError>;
 }
 
+/// The most files a listing may hold (spec §8): a longer one is not an app's
+/// folder, and reading on would only fill the memory.
+pub const MAX_LISTING: usize = 100_000;
+
+/// Fails a listing grown past `MAX_LISTING`, so paging stops there.
+#[cfg(any(feature = "dal", feature = "http"))]
+pub(crate) fn bounded(entries: &[Entry], label: &str) -> Result<(), StoreError> {
+    if entries.len() > MAX_LISTING {
+        return Err(StoreError::data(format!("{label} lists more than {MAX_LISTING} files: it is not an app's folder")));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

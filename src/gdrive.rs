@@ -7,7 +7,7 @@ use crate::error::StoreError;
 use crate::http;
 use crate::oauth::{self, Provider};
 use crate::platform::Platform;
-use crate::store::{Caps, Conditional, Entry, Precondition, Quota, Revision, Store};
+use crate::store::{self, Caps, Conditional, Entry, Precondition, Quota, Revision, Store};
 use std::sync::Arc;
 
 const LABEL: &str = "Google Drive";
@@ -45,7 +45,7 @@ impl GoogleDrive {
     /// Sends a request with the login.
     fn send(&self, method: &str, url: &str, content_type: Option<&str>, body: &[u8]) -> Result<http::Reply, StoreError> {
         let bearer = self.login.bearer()?;
-        let mut headers = vec![("Authorization", bearer.as_str())];
+        let mut headers = vec![("Authorization", bearer.expose())];
         if let Some(content_type) = content_type {
             headers.push(("Content-Type", content_type));
         }
@@ -146,6 +146,7 @@ impl Store for GoogleDrive {
                     entries.push(Entry { name: name.to_string(), revision: None, size });
                 }
             }
+            store::bounded(&entries, LABEL)?;
             match page["nextPageToken"].as_str() {
                 Some(token) => page_token = Some(token.to_string()),
                 None => return Ok(entries),
@@ -157,7 +158,8 @@ impl Store for GoogleDrive {
         let Some(id) = self.find_file(path)? else {
             return Err(StoreError::not_found(format!("Google Drive has no {path}")));
         };
-        let reply = self.get_url(&format!("{FILES}/{id}?alt=media"))?;
+        let bearer = self.login.bearer()?;
+        let reply = self.login.settle(http::send_file("GET", &format!("{FILES}/{id}?alt=media"), &[("Authorization", bearer.expose())], &[]))?;
         if reply.status != 200 {
             return self.login.settle(Err(http::from_reply("Google Drive download", &reply)));
         }

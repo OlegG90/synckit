@@ -22,7 +22,7 @@ gdrive = ["http"]
 onedrive = ["http"]
 # Inner parts the stores share: OpenDAL on its runtime, and SyncKit's HTTP
 # client. Without any store, SyncKit is the engine and the classes alone.
-dal = ["dep:opendal", "dep:rustls", "dep:tokio"]
+dal = ["dep:opendal", "opendal/layers-timeout", "dep:rustls", "dep:tokio"]
 http = ["dep:ureq"]
 
 [dependencies]

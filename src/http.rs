@@ -3,13 +3,20 @@
 //! back sorted into the store error kinds, with a sentence for the person.
 
 use crate::error::{Kind, StoreError};
+#[cfg(feature = "webdav")]
+use crate::secret::Secret;
 use std::sync::OnceLock;
 use std::time::Duration;
 use ureq::config::RedirectAuthHeaders;
-use ureq::{Agent, ResponseExt};
+use ureq::Agent;
 
-/// The largest answer read: a big illustrated book, with room to spare.
-const MAX_BODY: u64 = 300 * 1024 * 1024;
+/// The largest file read: a big illustrated book, with room to spare.
+#[cfg(any(feature = "dropbox", feature = "gdrive", feature = "onedrive"))]
+const FILE_LIMIT: u64 = 300 * 1024 * 1024;
+/// The largest answer of an API (a listing page, a token) read (spec §8).
+const API_LIMIT: u64 = crate::classes::MAX_RECORDS_BYTES;
+/// How many times a request that carries a login follows its server on.
+const MAX_HOPS: usize = 5;
 const TIMEOUT: Duration = Duration::from_secs(60);
 /// How long to wait for a server to pick up: one that is off says nothing at all.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -44,28 +51,60 @@ fn agent() -> &'static Agent {
     })
 }
 
-/// Sends a request with headers and a body, and reads the answer. A request
-/// that carries a login is refused when a redirect leads it off the server,
-/// so the login never leaves it; one without (a cloud's short-lived download
-/// address) may follow.
+/// Sends a request to an API with headers and a body, and reads the answer,
+/// at most `API_LIMIT` of it.
 pub fn send(method: &str, url: &str, headers: &[(&str, &str)], body: &[u8]) -> Result<Reply, StoreError> {
-    let mut request = ureq::http::Request::builder().method(method).uri(url);
-    for (name, value) in headers {
-        request = request.header(*name, *value);
-    }
-    let request = request.body(body.to_vec()).map_err(|e| StoreError::unsupported(format!("{method} {}: {e}", host_of(url))))?;
-    let failed = |e: ureq::Error| failure(&e, url);
-    let mut response = agent().run(request).map_err(failed)?;
+    exchange(method, url, headers, body, API_LIMIT)
+}
+
+/// The same for a file's bytes, at most `FILE_LIMIT` of them.
+#[cfg(any(feature = "dropbox", feature = "gdrive", feature = "onedrive"))]
+pub fn send_file(method: &str, url: &str, headers: &[(&str, &str)], body: &[u8]) -> Result<Reply, StoreError> {
+    exchange(method, url, headers, body, FILE_LIMIT)
+}
+
+/// Sends a request and reads at most `limit` of the answer. A request that
+/// carries a login follows its server on only to the same origin (scheme,
+/// host and port), checked before it is sent again, so the login never goes
+/// to another server or over plain http; one without (a cloud's short-lived
+/// download address) may follow anywhere.
+fn exchange(method: &str, url: &str, headers: &[(&str, &str)], body: &[u8], limit: u64) -> Result<Reply, StoreError> {
     let carries_login = headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("authorization"));
-    if carries_login && origin_of(&response.get_uri().to_string()) != origin_of(url) {
-        return Err(StoreError::new(Kind::Http { status: 0 }, format!("{} sent the request on to another server", host_of(url))));
+    let (mut method, mut url, mut body) = (method.to_string(), url.to_string(), body.to_vec());
+    for _ in 0..=MAX_HOPS {
+        let mut request = ureq::http::Request::builder().method(method.as_str()).uri(url.as_str());
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        let request = request.body(body.clone()).map_err(|e| StoreError::unsupported(format!("{method} {}: {e}", host_of(&url))))?;
+        let failed = |e: ureq::Error| failure(&e, &url);
+        let mut response = if carries_login {
+            agent().run(agent().configure_request(request).max_redirects(0).max_redirects_will_error(false).build()).map_err(failed)?
+        } else {
+            agent().run(request).map_err(failed)?
+        };
+        let header = |name: &str| response.headers().get(name).and_then(|v| v.to_str().ok()).map(str::to_string);
+        let status = response.status().as_u16();
+        if carries_login && (300..400).contains(&status) {
+            if let Some(next) = header("location").and_then(|to| url::Url::parse(&url).ok()?.join(&to).ok()) {
+                if origin_of(next.as_str()) != origin_of(&url) {
+                    return Err(StoreError::new(Kind::Http { status: 0 }, format!("{} sent the request on to another server", host_of(&url))));
+                }
+                // 307 and 308 repeat the request; the others fetch the answer.
+                if !matches!(status, 307 | 308) {
+                    method = "GET".into();
+                    body.clear();
+                }
+                url = next.to_string();
+                continue;
+            }
+        }
+        let etag = header("etag");
+        let retry_after = header("retry-after").and_then(|v| v.trim().parse().ok());
+        let body = response.body_mut().with_config().limit(limit).read_to_vec().map_err(failed)?;
+        return Ok(Reply { status, body, etag, retry_after });
     }
-    let header = |name: &str| response.headers().get(name).and_then(|v| v.to_str().ok()).map(str::to_string);
-    let etag = header("etag");
-    let retry_after = header("retry-after").and_then(|v| v.trim().parse().ok());
-    let status = response.status().as_u16();
-    let body = response.body_mut().with_config().limit(MAX_BODY).read_to_vec().map_err(failed)?;
-    Ok(Reply { status, body, etag, retry_after })
+    Err(StoreError::new(Kind::Http { status: 0 }, format!("{} keeps sending the request on", host_of(&url))))
 }
 
 /// The failure an answer that is not a success means: "<what> failed
@@ -116,7 +155,7 @@ fn failure(error: &ureq::Error, url: &str) -> StoreError {
 }
 
 /// Scheme, host and port of a URL ("" if it isn't one).
-fn origin_of(url: &str) -> String {
+pub(crate) fn origin_of(url: &str) -> String {
     url::Url::parse(url).map(|u| u.origin().ascii_serialization()).unwrap_or_default()
 }
 
@@ -125,11 +164,13 @@ pub fn host_of(url: &str) -> String {
     url::Url::parse(url).ok().and_then(|u| u.host_str().map(str::to_string)).unwrap_or_else(|| url.to_string())
 }
 
-/// A Basic `Authorization` header for a login.
+/// A Basic `Authorization` header for a login, wiped when dropped like the
+/// password it carries.
 #[cfg(feature = "webdav")]
-pub fn basic(user: &str, password: &str) -> String {
+pub fn basic(user: &str, password: &str) -> Secret {
     use base64::Engine;
-    format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("{user}:{password}")))
+    let pair = zeroize::Zeroizing::new(format!("{user}:{password}"));
+    Secret::new(format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(pair.as_bytes())))
 }
 
 /// Whether plain `http://` may go to this host (spec §4.5): a private
@@ -178,6 +219,52 @@ mod tests {
         for host in ["example.com", "8.8.8.8", "100.200.1.1", "nas.example.org", "[2001:db8::1]"] {
             assert!(!plain_http_allowed(host), "{host}");
         }
+    }
+
+    /// Serves each connection's request with the answer `answer` gives for its
+    /// request line, and returns the server's address.
+    fn serve(answer: impl Fn(&str) -> String + Send + 'static) -> String {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let mut header = String::new();
+                while reader.read_line(&mut header).is_ok_and(|n| n > 2) {
+                    header.clear();
+                }
+                let _ = (&stream).write_all(answer(&line).as_bytes());
+            }
+        });
+        address
+    }
+
+    #[test]
+    fn a_login_follows_its_server_only_to_the_same_origin() {
+        let elsewhere = serve(|_| "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nno".into());
+        let server = serve(move |line| {
+            if line.contains("/moved") {
+                "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".into()
+            } else if line.contains("/away") {
+                format!("HTTP/1.1 302 Found\r\nLocation: {elsewhere}/x\r\nContent-Length: 0\r\n\r\n")
+            } else {
+                "HTTP/1.1 307 Temporary Redirect\r\nLocation: /moved\r\nContent-Length: 0\r\n\r\n".into()
+            }
+        });
+        let login = [("Authorization", "Bearer t")];
+        assert_eq!(send("GET", &format!("{server}/file"), &login, &[]).unwrap().body, b"ok");
+        let refused = send("GET", &format!("{server}/away"), &login, &[]).unwrap_err();
+        assert!(refused.message.contains("another server"), "{}", refused.message);
+    }
+
+    #[test]
+    fn an_api_answer_is_bounded() {
+        let big = API_LIMIT as usize + 1;
+        let server = serve(move |_| format!("HTTP/1.1 200 OK\r\nContent-Length: {big}\r\n\r\n{}", " ".repeat(big)));
+        assert_eq!(send("GET", &server, &[], &[]).unwrap_err().kind, Kind::Data);
     }
 
     #[test]

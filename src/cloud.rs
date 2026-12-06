@@ -106,16 +106,15 @@ impl Login {
         let refresh = self.kept().ok_or_else(|| StoreError::new(Kind::NotConnected, format!("{} is not connected.", self.provider.label)))?;
         let (access, lives, rotated) = self.provider.refresh(refresh.expose())?;
         if let Some(fresh) = rotated {
-            let _ = self.platform.credential_set(&self.credential_key, &Secret::new(fresh));
+            let _ = self.platform.credential_set(&self.credential_key, &fresh);
         }
-        let access = Secret::new(access);
         self.tokens.keep(&access, lives);
         Ok(access)
     }
 
-    /// The `Authorization` header for a request.
-    pub(crate) fn bearer(&self) -> Result<String, StoreError> {
-        Ok(format!("Bearer {}", self.access()?.expose()))
+    /// The `Authorization` header for a request, wiped when dropped.
+    pub(crate) fn bearer(&self) -> Result<Secret, StoreError> {
+        Ok(Secret::new(format!("Bearer {}", self.access()?.expose())))
     }
 
     /// Passes a call's outcome on; a turned-down login drops the access token,

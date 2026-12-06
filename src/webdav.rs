@@ -11,7 +11,7 @@ use crate::error::{Kind, StoreError};
 use crate::http;
 use crate::runtime::run;
 use crate::secret::Secret;
-use crate::store::{sha256_hex, Caps, Conditional, Entry, Precondition, Quota, Revision, Store};
+use crate::store::{self, sha256_hex, Caps, Conditional, Entry, Precondition, Quota, Revision, Store};
 use opendal::{services, Operator};
 use std::time::Duration;
 
@@ -53,6 +53,10 @@ impl WebDav {
         if url.query().is_some() || url.fragment().is_some() {
             return Err("The WebDAV address can't carry a query.".into());
         }
+        // A login in the address would end up in messages; it has its own fields.
+        if !url.username().is_empty() || url.password().is_some() {
+            return Err("The WebDAV address can't carry a user name or password: give them in their own fields.".into());
+        }
         let root = format!("{}/", url.path().trim_end_matches('/'));
         let endpoint = url[..url::Position::BeforePath].to_string();
         let mut builder = services::Webdav::default().endpoint(&endpoint).root(&root);
@@ -60,9 +64,9 @@ impl WebDav {
             None
         } else {
             builder = builder.username(&config.user).password(config.password.expose());
-            Some(Secret::new(http::basic(&config.user, config.password.expose())))
+            Some(http::basic(&config.user, config.password.expose()))
         };
-        let op = Operator::new(builder).map_err(|e| e.to_string())?;
+        let op = dal::limited(Operator::new(builder).map_err(|e| e.to_string())?);
         Ok(WebDav { op, base: format!("{endpoint}{root}"), auth })
     }
 
@@ -182,7 +186,7 @@ impl Store for WebDav {
             Err(e) if e.kind == Kind::NotFound => return Ok(Vec::new()),
             listed => listed?,
         };
-        Ok(entries
+        let entries: Vec<Entry> = entries
             .into_iter()
             .filter(|e| e.metadata().is_file())
             .map(|e| Entry {
@@ -190,7 +194,9 @@ impl Store for WebDav {
                 revision: e.metadata().etag().map(Revision::from_etag),
                 size: e.metadata().content_length(),
             })
-            .collect())
+            .collect();
+        store::bounded(&entries, "WebDAV")?;
+        Ok(entries)
     }
 
     fn get(&self, path: &str) -> Result<(Vec<u8>, Revision), StoreError> {

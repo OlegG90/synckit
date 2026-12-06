@@ -1,8 +1,22 @@
-//! What the stores built on Apache OpenDAL share: its errors sorted into the
-//! store error kinds.
+//! What the stores built on Apache OpenDAL share: time limits, so a store
+//! that stops answering never holds a round for good, and its errors sorted
+//! into the store error kinds.
 
 use crate::error::{Kind, StoreError};
-use opendal::ErrorKind;
+use opendal::layers::TimeoutLayer;
+use opendal::{ErrorKind, Operator};
+use std::time::Duration;
+
+/// How long a call that moves no file (a listing, a stat, a delete) may take.
+const CALL_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long a file's transfer may go without moving a byte.
+const STALL_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// An operator that gives up on a store that stopped answering: the failure
+/// is temporary, so the job is tried again later.
+pub(crate) fn limited(op: Operator) -> Operator {
+    op.layer(TimeoutLayer::new().with_timeout(CALL_TIMEOUT).with_io_timeout(STALL_TIMEOUT))
+}
 
 /// An OpenDAL failure as a store failure: "<label> <what> failed: <why>".
 /// `denied` is what a refused permission means for this store: a login turned

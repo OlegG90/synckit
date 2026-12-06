@@ -49,7 +49,9 @@ app ──(adapter: schema, hooks, status view)──▶ SyncKit
   ones built on OpenDAL hand each call to SyncKit's private tokio runtime (one worker thread, made on first
   use) and wait for it, so they work the same from a plain thread and from a thread of the app's own runtime.
   The app-facing engine API never blocks on the network: calls queue work or read a snapshot. A panic in a
-  store call is a failure of that call, never of the caller.
+  store call is a failure of that call, never of the caller, and a store that stops answering fails the
+  call as `Offline` (OpenDAL calls: 60 s for a call that moves no file, 30 s without a byte during a
+  transfer; HTTP: 60 s; any call: 30 min at most), so a round always ends.
 - **The app depends on SyncKit through adapter modules.** Its stores (and their network code) come in behind
   the app's own `sync` cargo feature; building the app without `sync` must compile, pass the app's tests and
   run every main function (§7.4). An app whose own transport needs the engine anyway (Book Reader's KOSync)
@@ -225,10 +227,16 @@ more pass.
 - A failed job waits 30 s, doubling up to 30 min; `RateLimited` at least 5 min or what the store asked;
   `Full` 30 min without counting; `Busy` short steps first (§4.3).
 - After **12** failed tries a job is dropped until the same work is queued again; the store's status keeps
-  the last failure.
+  the last failure. An `Unsupported` job is dropped at once.
 - `SignIn` and `Certificate` stop every job for that store until the person acts (the app calls `unblock`
-  when the store is connected again, or `sync_now`); the jobs stay.
+  when the store is connected again, or `sync_now`); the jobs stay. The stop takes effect within the round
+  (the store's next job is not tried) and is kept in `synckit.json`, so a restart does not spend the jobs'
+  tries again. A job without a store is the app's to keep away from a stopped store (`store_state`).
 - Once a store says it is `Full`, the round's other file jobs for it wait too, so a full store is asked once.
+  This holds for jobs that name the store; for a job spread over the stores, only the app knows which one
+  was full.
+- The worker's round and a round the app runs itself (`run_now`) never wait for each other: a job one of
+  them is running is left out of the other.
 - `NotConnected` is done, not failed: there is nothing to sync with.
 
 ### 5.4 Network policy
@@ -260,7 +268,9 @@ class A come with PswManager.
 - A **device id** is made once per installation (random, 128 bits, hex) and kept in `synckit.json`; the app
   may pass its own existing id instead (Book Reader keeps its device id).
 - `synckit.json` lives in the folder the app names (its data folder). Deleting it loses nothing of the
-  app's: the next pass starts from comparing local and remote state (§6).
+  app's: the next pass starts from comparing local and remote state (§6). It is written to a temporary
+  file, flushed to the disk and renamed over the old one, so a crash or a power cut leaves one or the other.
+  `queue` says when it could not be written, so an app can keep the work itself.
 - The file has a `version`; fields are added, never renamed or reshaped; older versions keep reading.
 
 ## 6. Data classes
@@ -324,7 +334,8 @@ For membership (the books in a library, bookmarks, tags).
   app passes `scan_empty_is_suspicious` (true by default).
 - **Functions:** `members(store, layout, format)` merges every device's file (removed elements stay in the
   map, `present()` false); `own_members` reads this device's back; `record_member` replaces one element in
-  it. The comparison with local elements, and the scan's safety, are the app's reconcile (§7.3).
+  it. A broken own file is `Data` and is never written over; an app that would rather start it over handles
+  that itself. The comparison with local elements, and the scan's safety, are the app's reconcile (§7.3).
 
 ### 6.4 Class D — blobs addressed by content
 
@@ -336,8 +347,8 @@ For big files that do not change (book files, attachments).
   file lands; a failed check tries the next store.
 - **Order:** the app's `priority(key)` (books being read first, then newest); `Full` stores keep the blob
   waiting (§5.3); `wifi_only` by default.
-- **Large first downloads:** above a limit the app sets (Book Reader: 10 files or 100 MB) SyncKit reports
-  the count and size and waits for the app's go-ahead.
+- **Large first downloads:** above a limit the app sets (Book Reader: 10 files or 100 MB) the app's
+  reconcile queues no downloads and asks the person first; SyncKit has no part in it.
 - **Functions:** `download_blob(store, name, verify)` checks the bytes before they are handed over (`Data`
   when `verify` refuses, so the caller tries the next store). The upload order, landing and naming are the
   app's, in its `run`. A per-device file the app reads whole (Book Reader's lists of catalogs) is found with
@@ -374,9 +385,10 @@ trait Platform: Send + Sync {
 }
 ```
 
-- Credential keys are namespaced by the app: `<app>:synckit:<store>:<account>`, so two apps under one
-  Windows user never meet. Apps that already keep tokens under their own names map them (§10).
-- Android background work (WorkManager) is the app's: it calls SyncKit's `run_due()` from its worker.
+- Credential keys are the app's: each store is given its key (`CloudSetup.credential_key`), and SyncKit
+  enforces nothing. A new app namespaces them, `<app>:synckit:<store>:<account>`, so two apps under one
+  Windows user never meet; apps that already keep tokens under their own names keep those (§10).
+- Android background work (WorkManager) is the app's: it calls the engine's `run_now` from its worker.
 
 ### 7.3 API (shape)
 
@@ -416,10 +428,14 @@ and keeps it, and SyncKit's engine names stores by id only.
   names, logins and tokens. It never parses an app's file except class B/C records it writes itself.
 - **Secrets:** passwords and tokens are held in `zeroize`-on-drop types, kept only through the platform's
   credential store, never in `synckit.json`, logs or error messages. An access token lives in memory.
-- **What leaves the device:** only requests to the configured stores. No telemetry, no other host; a
-  redirect to another host is not followed with credentials.
-- **Inputs from a store are untrusted:** sizes are bounded before reading (records 16 MiB, a listing 100,000
-  entries); a broken record is `Data`; a blob is verified before it lands.
+- **What leaves the device:** only requests to the configured stores. No telemetry, no other host. A request
+  that carries a login follows a redirect only to the same origin (scheme, host, port), checked before it is
+  sent again, so a login never goes to another host or over plain http; a listing's next page (OneDrive) is
+  taken only from the API's own host. A WebDAV address carrying a user name or password is refused: the
+  login has its own fields and never shows up in a message.
+- **Inputs from a store are untrusted:** sizes are bounded (a records file 16 MiB, passed over unread when
+  its listing says it is bigger; an API answer 16 MiB, a file 300 MiB, both cut off while reading; a listing
+  100,000 entries, paging stops there); a broken record is `Data`; a blob is verified before it lands.
 - **Loopback sign-in:** §4.4 limits. **Plain http:** §4.5 rules.
 - Every release answers in its PR: what new code can read, where cleartext lives and when it is wiped, what
   leaves the device.

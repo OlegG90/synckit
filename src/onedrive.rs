@@ -7,7 +7,7 @@ use crate::error::StoreError;
 use crate::http;
 use crate::oauth::Provider;
 use crate::platform::Platform;
-use crate::store::{Caps, Conditional, Entry, Precondition, Quota, Revision, Store};
+use crate::store::{self, Caps, Conditional, Entry, Precondition, Quota, Revision, Store};
 use std::sync::Arc;
 
 const LABEL: &str = "OneDrive";
@@ -46,7 +46,7 @@ impl OneDrive {
     /// Sends a request to Graph with the login.
     fn send(&self, method: &str, url: &str, content_type: Option<&str>, body: &[u8]) -> Result<http::Reply, StoreError> {
         let bearer = self.login.bearer()?;
-        let mut headers = vec![("Authorization", bearer.as_str())];
+        let mut headers = vec![("Authorization", bearer.expose())];
         if let Some(content_type) = content_type {
             headers.push(("Content-Type", content_type));
         }
@@ -107,9 +107,12 @@ impl Store for OneDrive {
                     entries.push(Entry { name: name.to_string(), revision: None, size: item["size"].as_u64().unwrap_or(0) });
                 }
             }
-            // The rest of a long folder comes page by page.
+            store::bounded(&entries, LABEL)?;
+            // The rest of a long folder comes page by page, from Graph only:
+            // the address comes from the answer, and the login goes with it.
             match page["@odata.nextLink"].as_str() {
-                Some(next) => url = next.to_string(),
+                Some(next) if http::origin_of(next) == http::origin_of(APP_ROOT) => url = next.to_string(),
+                Some(_) => return Err(StoreError::data("OneDrive sent the listing on to another server")),
                 None => return Ok(entries),
             }
         }
@@ -127,7 +130,7 @@ impl Store for OneDrive {
         }
         let item = cloud::json(&reply.body, "OneDrive file")?;
         let address = item["@microsoft.graph.downloadUrl"].as_str().ok_or_else(|| StoreError::data("OneDrive gave no download address"))?;
-        let reply = http::send("GET", address, &[], &[])?;
+        let reply = http::send_file("GET", address, &[], &[])?;
         if reply.status != 200 {
             return Err(http::from_reply("OneDrive download", &reply));
         }

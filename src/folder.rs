@@ -9,7 +9,7 @@
 use crate::dal;
 use crate::error::{Kind, StoreError};
 use crate::runtime::run;
-use crate::store::{sha256_hex, Caps, Conditional, Entry, Precondition, Quota, Revision, Store};
+use crate::store::{self, sha256_hex, Caps, Conditional, Entry, Precondition, Quota, Revision, Store};
 use opendal::{services, Operator};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -35,7 +35,7 @@ impl Folder {
         }
         let root_s = root.to_string_lossy().to_string();
         let temp = root.join(TEMP_DIR).to_string_lossy().to_string();
-        let op = Operator::new(services::Fs::default().root(&root_s).atomic_write_dir(&temp)).map_err(|e| e.to_string())?;
+        let op = dal::limited(Operator::new(services::Fs::default().root(&root_s).atomic_write_dir(&temp)).map_err(|e| e.to_string())?);
         Ok(Folder { op, root: root.to_path_buf() })
     }
 
@@ -92,11 +92,10 @@ impl Store for Folder {
             Err(e) if e.kind == Kind::NotFound => return Ok(Vec::new()),
             listed => listed?,
         };
-        Ok(entries
-            .into_iter()
-            .filter(|e| e.metadata().is_file())
-            .map(|e| Entry { name: e.name().to_string(), revision: None, size: e.metadata().content_length() })
-            .collect())
+        let entries: Vec<Entry> =
+            entries.into_iter().filter(|e| e.metadata().is_file()).map(|e| Entry { name: e.name().to_string(), revision: None, size: e.metadata().content_length() }).collect();
+        store::bounded(&entries, "The sync folder")?;
+        Ok(entries)
     }
 
     fn get(&self, path: &str) -> Result<(Vec<u8>, Revision), StoreError> {
