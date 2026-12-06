@@ -13,24 +13,28 @@ exclude = ["spikes"]
 [features]
 default = ["webdav", "folder", "dropbox", "gdrive", "onedrive"]
 # A WebDAV server (a NAS): OpenDAL for reading, SyncKit's own conditional PUT.
-webdav = ["opendal/services-webdav", "dep:opendal-http-transport-reqwest"]
+webdav = ["dal", "http", "opendal/services-webdav", "dep:opendal-http-transport-reqwest"]
 # A folder: a local path or a UNC path to a network share.
-folder = ["opendal/services-fs"]
+folder = ["dal", "opendal/services-fs"]
 # The clouds, each the app's own folder in it, signed in with OAuth.
-dropbox = []
-gdrive = []
-onedrive = []
+dropbox = ["http"]
+gdrive = ["http"]
+onedrive = ["http"]
+# Inner parts the stores share: OpenDAL on its runtime, and SyncKit's HTTP
+# client. Without any store, SyncKit is the engine and the classes alone.
+dal = ["dep:opendal", "dep:rustls", "dep:tokio"]
+http = ["dep:ureq"]
 
 [dependencies]
 # Default features pull reqwest with rustls on aws-lc-rs; the apps use rustls
 # on ring, so SyncKit takes the transport without a provider and installs ring.
-opendal = { version = "0.59.5", default-features = false, features = ["executors-tokio", "auto-register-services", "http-transport-reqwest-rustls-no-provider"] }
+opendal = { version = "0.59.5", default-features = false, features = ["executors-tokio", "auto-register-services", "http-transport-reqwest-rustls-no-provider"], optional = true }
 opendal-http-transport-reqwest = { version = "0.59.5", default-features = false, features = ["rustls-no-provider"], optional = true }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"], optional = true }
 # The runtime OpenDAL's futures run on: SyncKit's own, one thread.
-tokio = { version = "1", features = ["rt-multi-thread", "time"] }
+tokio = { version = "1", features = ["rt-multi-thread", "time"], optional = true }
 # SyncKit's own requests (the conditional PUT, quotas; the clouds' APIs), the same client as the apps.
-ureq = { version = "3", default-features = false, features = ["rustls", "gzip"] }
+ureq = { version = "3", default-features = false, features = ["rustls", "gzip"], optional = true }
 url = "2.5"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

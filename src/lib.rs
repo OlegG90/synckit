@@ -12,7 +12,7 @@ mod store;
 
 #[cfg(any(feature = "dropbox", feature = "gdrive", feature = "onedrive"))]
 mod cloud;
-#[cfg(any(feature = "webdav", feature = "folder"))]
+#[cfg(feature = "dal")]
 mod dal;
 #[cfg(feature = "dropbox")]
 mod dropbox;
@@ -20,13 +20,13 @@ mod dropbox;
 mod folder;
 #[cfg(feature = "gdrive")]
 mod gdrive;
-#[cfg(any(feature = "webdav", feature = "dropbox", feature = "gdrive", feature = "onedrive"))]
+#[cfg(feature = "http")]
 mod http;
 #[cfg(any(feature = "dropbox", feature = "gdrive", feature = "onedrive"))]
 mod oauth;
 #[cfg(feature = "onedrive")]
 mod onedrive;
-#[cfg(any(feature = "webdav", feature = "folder"))]
+#[cfg(feature = "dal")]
 mod runtime;
 #[cfg(feature = "webdav")]
 mod webdav;
