@@ -1,9 +1,8 @@
 //! SyncKit's own HTTP requests: the requests OpenDAL does not send (WebDAV's
-//! conditional `PUT`, its quota), and later the clouds' APIs. Failures come
+//! conditional `PUT`, its quota), the clouds' APIs and their sign-in. Failures come
 //! back sorted into the store error kinds, with a sentence for the person.
 
 use crate::error::{Kind, StoreError};
-use std::net::IpAddr;
 use std::sync::OnceLock;
 use std::time::Duration;
 use ureq::config::RedirectAuthHeaders;
@@ -21,6 +20,7 @@ pub struct Reply {
     pub status: u16,
     pub body: Vec<u8>,
     /// The `ETag` header, if the answer has one.
+    #[cfg_attr(not(feature = "webdav"), allow(dead_code))]
     pub etag: Option<String>,
     /// The `Retry-After` header in seconds, if the answer says.
     pub retry_after: Option<u64>,
@@ -44,8 +44,10 @@ fn agent() -> &'static Agent {
     })
 }
 
-/// Sends a request with headers and a body, and reads the answer. A redirect
-/// that leads off the server is refused, so a login never leaves it.
+/// Sends a request with headers and a body, and reads the answer. A request
+/// that carries a login is refused when a redirect leads it off the server,
+/// so the login never leaves it; one without (a cloud's short-lived download
+/// address) may follow.
 pub fn send(method: &str, url: &str, headers: &[(&str, &str)], body: &[u8]) -> Result<Reply, StoreError> {
     let mut request = ureq::http::Request::builder().method(method).uri(url);
     for (name, value) in headers {
@@ -54,7 +56,8 @@ pub fn send(method: &str, url: &str, headers: &[(&str, &str)], body: &[u8]) -> R
     let request = request.body(body.to_vec()).map_err(|e| StoreError::unsupported(format!("{method} {}: {e}", host_of(url))))?;
     let failed = |e: ureq::Error| failure(&e, url);
     let mut response = agent().run(request).map_err(failed)?;
-    if origin_of(&response.get_uri().to_string()) != origin_of(url) {
+    let carries_login = headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("authorization"));
+    if carries_login && origin_of(&response.get_uri().to_string()) != origin_of(url) {
         return Err(StoreError::new(Kind::Http { status: 0 }, format!("{} sent the request on to another server", host_of(url))));
     }
     let header = |name: &str| response.headers().get(name).and_then(|v| v.to_str().ok()).map(str::to_string);
@@ -70,6 +73,10 @@ pub fn send(method: &str, url: &str, headers: &[(&str, &str)], body: &[u8]) -> R
 pub fn from_reply(what: &str, reply: &Reply) -> StoreError {
     let said = String::from_utf8_lossy(&reply.body);
     let kind = match reply.status {
+        // Dropbox answers a full account with 409, Drive with 403.
+        409 | 403 if said.contains("insufficient_space") || said.contains("storageQuotaExceeded") => Kind::Full,
+        // Drive says it is rate limited with a 403.
+        403 if said.contains("ateLimitExceeded") => Kind::RateLimited { after: reply.retry_after.map(Duration::from_secs) },
         401 | 403 => Kind::SignIn,
         404 => Kind::NotFound,
         412 => Kind::Changed,
@@ -119,6 +126,7 @@ pub fn host_of(url: &str) -> String {
 }
 
 /// A Basic `Authorization` header for a login.
+#[cfg(feature = "webdav")]
 pub fn basic(user: &str, password: &str) -> String {
     use base64::Engine;
     format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("{user}:{password}")))
@@ -127,7 +135,9 @@ pub fn basic(user: &str, password: &str) -> String {
 /// Whether plain `http://` may go to this host (spec §4.5): a private
 /// address, a single-label name, `.local` / `.lan`, or Tailscale. Basic auth
 /// over http sends the password in the clear, so anything else needs https.
+#[cfg(feature = "webdav")]
 pub fn plain_http_allowed(host: &str) -> bool {
+    use std::net::IpAddr;
     let host = host.trim_start_matches('[').trim_end_matches(']').trim_end_matches('.').to_ascii_lowercase();
     match host.parse::<IpAddr>() {
         Ok(IpAddr::V4(ip)) => {
@@ -160,6 +170,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "webdav")]
     fn plain_http_only_stays_at_home() {
         for host in ["192.168.1.10", "10.0.0.2", "172.16.5.1", "127.0.0.1", "100.101.102.103", "nas", "nas.local", "nas.lan", "nas.tail1234.ts.net", "[fd00::1]", "[::1]"] {
             assert!(plain_http_allowed(host), "{host}");

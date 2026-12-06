@@ -1,0 +1,236 @@
+//! What the three clouds share: the app's setup, the login (a refresh token
+//! kept through the platform, an access token in memory), and the rules their
+//! files follow. Each cloud only knows its own API.
+
+use crate::error::{Kind, StoreError};
+use crate::oauth::{self, PendingLogin, Provider, Redirect, TokenCache};
+use crate::platform::Platform;
+use crate::secret::Secret;
+use crate::store::{Precondition, Store};
+use std::sync::Arc;
+
+/// What the app gives for a cloud (spec §7.1): its OAuth client and where the
+/// login is kept. Client ids and secrets are the app's; SyncKit holds none.
+#[derive(Debug, Clone)]
+pub struct CloudSetup {
+    pub client_id: String,
+    /// Google's Desktop clients need their secret even with PKCE.
+    pub client_secret: Option<String>,
+    /// Where the browser's answer comes back (its port is registered with the provider).
+    pub redirect: Redirect,
+    /// The credential key the refresh token is kept under.
+    pub credential_key: String,
+    /// The credential key a sign-in on the app's scheme waits under.
+    pub pending_key: String,
+}
+
+/// A cloud: a store with a sign-in.
+pub trait Cloud: Store {
+    /// The cloud's login.
+    fn login(&self) -> &Login;
+}
+
+/// A cloud's login: the refresh token kept through the platform, the access
+/// token kept in memory while it lives.
+pub struct Login {
+    provider: Provider,
+    platform: Arc<dyn Platform>,
+    credential_key: String,
+    pending_key: String,
+    tokens: TokenCache,
+}
+
+impl Login {
+    /// The login for a provider, in the app's setup.
+    pub(crate) fn new(provider: Provider, platform: Arc<dyn Platform>, setup: CloudSetup) -> Self {
+        Login { provider, platform, credential_key: setup.credential_key, pending_key: setup.pending_key, tokens: TokenCache::new() }
+    }
+
+    /// Whether a refresh token is kept (a sign-in happened).
+    pub fn connected(&self) -> bool {
+        self.platform.credential_get(&self.credential_key).is_some()
+    }
+
+    /// Starts a sign-in: open the returned login's `url` in the browser. A
+    /// loopback login listens already; finish it with `finish`. A login on the
+    /// app's scheme finishes with `finish_answer` when the answer comes back.
+    pub fn begin(&self) -> Result<PendingLogin, StoreError> {
+        if self.provider.client_id.is_empty() {
+            return Err(StoreError::unsupported(format!("{} is not set up: the app gave no client id.", self.provider.label)));
+        }
+        oauth::begin(&self.provider, self.platform.as_ref(), &self.pending_key)
+    }
+
+    /// Waits for the browser on the loopback address and keeps the login.
+    pub fn finish(&self, login: PendingLogin) -> Result<(), StoreError> {
+        let refresh = oauth::finish(&self.provider, login, self.kept())?;
+        self.keep(&refresh)
+    }
+
+    /// Finishes a sign-in on the app's scheme with the address the browser
+    /// came back to, and keeps the login.
+    pub fn finish_answer(&self, answer: &str) -> Result<(), StoreError> {
+        let refresh = oauth::finish_answer(&self.provider, self.platform.as_ref(), &self.pending_key, answer, self.kept())?;
+        self.keep(&refresh)
+    }
+
+    /// Forgets the login, a sign-in still waiting for the browser, and the
+    /// access token. The cloud's files stay where they are.
+    pub fn disconnect(&self) {
+        self.platform.credential_delete(&self.credential_key);
+        self.platform.credential_delete(&self.pending_key);
+        self.tokens.clear();
+    }
+
+    /// The kept refresh token.
+    fn kept(&self) -> Option<Secret> {
+        self.platform.credential_get(&self.credential_key)
+    }
+
+    /// Keeps the refresh token of a new sign-in, then drops an access token of
+    /// an earlier account (in this order, so a sync running meanwhile can't
+    /// keep the old account's token after the drop).
+    fn keep(&self, refresh: &Secret) -> Result<(), StoreError> {
+        self.platform.credential_set(&self.credential_key, refresh).map_err(|e| StoreError::new(Kind::Http { status: 0 }, e))?;
+        self.tokens.clear();
+        Ok(())
+    }
+
+    /// An access token: the kept one while it lives, else a fresh one.
+    /// `NotConnected` when no sign-in happened. A provider that hands out a new
+    /// refresh token with every refresh (Microsoft) has the newest one kept;
+    /// a failed save leaves the kept one, which stays valid.
+    pub(crate) fn access(&self) -> Result<Secret, StoreError> {
+        if let Some(token) = self.tokens.fresh() {
+            return Ok(token);
+        }
+        let refresh = self.kept().ok_or_else(|| StoreError::new(Kind::NotConnected, format!("{} is not connected.", self.provider.label)))?;
+        let (access, lives, rotated) = self.provider.refresh(refresh.expose())?;
+        if let Some(fresh) = rotated {
+            let _ = self.platform.credential_set(&self.credential_key, &Secret::new(fresh));
+        }
+        let access = Secret::new(access);
+        self.tokens.keep(&access, lives);
+        Ok(access)
+    }
+
+    /// The `Authorization` header for a request.
+    pub(crate) fn bearer(&self) -> Result<String, StoreError> {
+        Ok(format!("Bearer {}", self.access()?.expose()))
+    }
+
+    /// Passes a call's outcome on; a turned-down login drops the access token,
+    /// so the next call signs in again and says what is wrong instead of
+    /// reusing a revoked token until it expires.
+    pub(crate) fn settle<T>(&self, result: Result<T, StoreError>) -> Result<T, StoreError> {
+        if matches!(&result, Err(e) if e.kind == Kind::SignIn) {
+            self.tokens.clear();
+        }
+        result
+    }
+}
+
+/// Refuses the conditions the clouds can't keep yet (see `Conditional::None`).
+pub(crate) fn unconditional(when: &Precondition, label: &str) -> Result<(), StoreError> {
+    match when {
+        Precondition::None => Ok(()),
+        _ => Err(StoreError::unsupported(format!("{label} writes without conditions for now"))),
+    }
+}
+
+/// Refuses a folder other than the app folder's root: the clouds keep their
+/// files side by side.
+pub(crate) fn root_only(dir: &str, label: &str) -> Result<(), StoreError> {
+    match dir.trim_matches('/') {
+        "" => Ok(()),
+        _ => Err(StoreError::unsupported(format!("{label} keeps its files in one folder"))),
+    }
+}
+
+/// A JSON answer, or `Data` naming what was being read.
+pub(crate) fn json(body: &[u8], what: &str) -> Result<serde_json::Value, StoreError> {
+    serde_json::from_slice(body).map_err(|e| StoreError::data(format!("{what} is not ours: {e}")))
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::platform::Network;
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    /// A platform for tests: credentials in memory.
+    #[derive(Default)]
+    pub struct MemPlatform(pub Mutex<HashMap<String, String>>);
+
+    impl Platform for MemPlatform {
+        fn credential_get(&self, key: &str) -> Option<Secret> {
+            self.0.lock().unwrap().get(key).map(|v| Secret::new(v.as_str()))
+        }
+        fn credential_set(&self, key: &str, value: &Secret) -> Result<(), String> {
+            self.0.lock().unwrap().insert(key.into(), value.expose().into());
+            Ok(())
+        }
+        fn credential_delete(&self, key: &str) {
+            self.0.lock().unwrap().remove(key);
+        }
+        fn network(&self) -> Network {
+            Network::Unmetered
+        }
+        fn open_browser(&self, _url: &str) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    /// A provider for tests, with the setup's client.
+    fn provider(setup: CloudSetup) -> Provider {
+        Provider {
+            label: "Cloud",
+            authorize_url: "https://login.example/authorize",
+            token_url: "https://login.example/token",
+            scope: None,
+            extra: &[],
+            scope_on_token: false,
+            client_id: setup.client_id,
+            client_secret: setup.client_secret,
+            redirect: setup.redirect,
+        }
+    }
+
+    /// A setup with the given client id, keeping its login under "cloud".
+    pub fn setup(client_id: &str) -> CloudSetup {
+        CloudSetup {
+            client_id: client_id.into(),
+            client_secret: None,
+            redirect: Redirect::Loopback { port: 0, path: "/cloud" },
+            credential_key: "cloud".into(),
+            pending_key: "cloud-login".into(),
+        }
+    }
+
+    #[test]
+    fn without_a_login_a_cloud_is_not_connected() {
+        let platform = Arc::new(MemPlatform::default());
+        let login = Login::new(provider(setup("key")), platform.clone(), setup("key"));
+        assert!(!login.connected());
+        assert_eq!(login.access().unwrap_err().kind, Kind::NotConnected);
+        login.keep(&Secret::new("refresh")).unwrap();
+        assert!(login.connected());
+        login.disconnect();
+        assert!(platform.0.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_cloud_without_a_client_id_says_so() {
+        let login = Login::new(provider(setup("")), Arc::new(MemPlatform::default()), setup(""));
+        assert_eq!(login.begin().err().map(|e| e.kind), Some(Kind::Unsupported));
+    }
+
+    #[test]
+    fn the_clouds_write_without_conditions_in_one_folder() {
+        assert!(unconditional(&Precondition::None, "Dropbox").is_ok());
+        assert_eq!(unconditional(&Precondition::IfAbsent, "Dropbox").unwrap_err().kind, Kind::Unsupported);
+        assert!(root_only("", "Dropbox").is_ok() && root_only("/", "Dropbox").is_ok());
+        assert!(root_only("books", "Dropbox").is_err());
+    }
+}

@@ -11,11 +11,15 @@ rust-version = "1.85"
 exclude = ["spikes"]
 
 [features]
-default = ["webdav", "folder"]
+default = ["webdav", "folder", "dropbox", "gdrive", "onedrive"]
 # A WebDAV server (a NAS): OpenDAL for reading, SyncKit's own conditional PUT.
 webdav = ["opendal/services-webdav", "dep:opendal-http-transport-reqwest"]
 # A folder: a local path or a UNC path to a network share.
 folder = ["opendal/services-fs"]
+# The clouds, each the app's own folder in it, signed in with OAuth.
+dropbox = []
+gdrive = []
+onedrive = []
 
 [dependencies]
 # Default features pull reqwest with rustls on aws-lc-rs; the apps use rustls
@@ -28,6 +32,8 @@ tokio = { version = "1", features = ["rt-multi-thread", "time"] }
 # SyncKit's own requests (the conditional PUT, quotas; the clouds' APIs), the same client as the apps.
 ureq = { version = "3", default-features = false, features = ["rustls", "gzip"] }
 url = "2.5"
+serde_json = "1"
+rand = "0.9"
 base64 = "0.23"
 sha2 = "0.10"
 zeroize = "1"

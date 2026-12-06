@@ -55,6 +55,10 @@ pub enum Conditional {
     CheckThenWrite,
     /// SyncKit compares the content's hash before the replace.
     ContentOnly,
+    /// Not yet: the clouds write per-device files only, and their conditional
+    /// uploads come with PswManager's clouds (spec §10, step 4). `IfMatch`
+    /// and `IfAbsent` are `Unsupported` there.
+    None,
 }
 
 /// What a store can do.
