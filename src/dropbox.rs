@@ -157,9 +157,7 @@ impl Store for Dropbox {
 
     fn quota(&self) -> Result<Option<Quota>, StoreError> {
         let reply = self.login.settle(self.call("https://api.dropboxapi.com/2/users/get_space_usage", None, Some("application/json"), b"null"))?;
-        if reply.status != 200 {
-            return self.login.settle(Err(http::from_reply("Dropbox space", &reply)));
-        }
+        let reply = self.login.expect(reply, &[200], "Dropbox space")?;
         let usage = cloud::json(&reply.body, "Dropbox space")?;
         // A team account shares its space: its own `used` counts against the team's.
         let used = usage["allocation"]["used"].as_u64().or_else(|| usage["used"].as_u64());

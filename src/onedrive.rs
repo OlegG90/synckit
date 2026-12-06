@@ -43,15 +43,6 @@ impl OneDrive {
         OneDrive { login: Login::new(provider(setup.clone()), platform, setup) }
     }
 
-    /// Sends a request to Graph with the login.
-    fn send(&self, method: &str, url: &str, content_type: Option<&str>, body: &[u8]) -> Result<http::Reply, StoreError> {
-        let bearer = self.login.bearer()?;
-        let mut headers = vec![("Authorization", bearer.expose())];
-        if let Some(content_type) = content_type {
-            headers.push(("Content-Type", content_type));
-        }
-        self.login.settle(http::send(method, url, &headers, body))
-    }
 }
 
 /// A file's name in the app folder. OneDrive refuses some characters that file
@@ -93,14 +84,12 @@ impl Store for OneDrive {
         let mut entries = Vec::new();
         let mut url = format!("{APP_ROOT}/children?$select=name,file,size&$top=1000");
         loop {
-            let reply = self.send("GET", &url, None, &[])?;
+            let reply = self.login.send("GET", &url, None, &[])?;
             // An app folder nothing was ever written to may not exist yet.
             if reply.status == 404 {
                 return Ok(entries);
             }
-            if reply.status != 200 {
-                return self.login.settle(Err(http::from_reply("OneDrive list", &reply)));
-            }
+            let reply = self.login.expect(reply, &[200], "OneDrive list")?;
             let page = cloud::json(&reply.body, "OneDrive list")?;
             for item in page["value"].as_array().into_iter().flatten().filter(|item| item.get("file").is_some()) {
                 if let Some(name) = item["name"].as_str() {
@@ -121,13 +110,11 @@ impl Store for OneDrive {
     /// The bytes live on another server: the file's metadata names a
     /// short-lived address that needs no token.
     fn get(&self, path: &str) -> Result<(Vec<u8>, Revision), StoreError> {
-        let reply = self.send("GET", &item_url(path, ""), None, &[])?;
+        let reply = self.login.send("GET", &item_url(path, ""), None, &[])?;
         if reply.status == 404 {
             return Err(StoreError::not_found(format!("OneDrive has no {path}")));
         }
-        if reply.status != 200 {
-            return self.login.settle(Err(http::from_reply("OneDrive download", &reply)));
-        }
+        let reply = self.login.expect(reply, &[200], "OneDrive download")?;
         let item = cloud::json(&reply.body, "OneDrive file")?;
         let address = item["@microsoft.graph.downloadUrl"].as_str().ok_or_else(|| StoreError::data("OneDrive gave no download address"))?;
         let reply = http::send_file("GET", address, &[], &[])?;
@@ -141,7 +128,7 @@ impl Store for OneDrive {
     fn put(&self, path: &str, data: &[u8], when: Precondition) -> Result<Revision, StoreError> {
         cloud::unconditional(&when, LABEL)?;
         let url = item_url(path, ":/content?@microsoft.graph.conflictBehavior=replace");
-        let reply = self.send("PUT", &url, Some("application/octet-stream"), data)?;
+        let reply = self.login.send("PUT", &url, Some("application/octet-stream"), data)?;
         match reply.status {
             200 | 201 => Ok(Revision::of_content(data)),
             _ => self.login.settle(Err(http::from_reply("OneDrive upload", &reply))),
@@ -150,7 +137,7 @@ impl Store for OneDrive {
 
     fn delete(&self, path: &str, when: Precondition) -> Result<(), StoreError> {
         cloud::unconditional(&when, LABEL)?;
-        let reply = self.send("DELETE", &item_url(path, ""), None, &[])?;
+        let reply = self.login.send("DELETE", &item_url(path, ""), None, &[])?;
         match reply.status {
             200 | 204 | 404 => Ok(()),
             _ => self.login.settle(Err(http::from_reply("OneDrive delete", &reply))),
@@ -158,10 +145,8 @@ impl Store for OneDrive {
     }
 
     fn quota(&self) -> Result<Option<Quota>, StoreError> {
-        let reply = self.send("GET", "https://graph.microsoft.com/v1.0/me/drive?$select=quota", None, &[])?;
-        if reply.status != 200 {
-            return self.login.settle(Err(http::from_reply("OneDrive space", &reply)));
-        }
+        let reply = self.login.send("GET", "https://graph.microsoft.com/v1.0/me/drive?$select=quota", None, &[])?;
+        let reply = self.login.expect(reply, &[200], "OneDrive space")?;
         let drive = cloud::json(&reply.body, "OneDrive space")?;
         Ok(drive["quota"]["used"].as_u64().zip(drive["quota"]["total"].as_u64()).map(|(used, total)| Quota { used, total }))
     }

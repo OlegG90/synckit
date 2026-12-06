@@ -259,10 +259,13 @@ pub fn queue(outbox: &mut Vec<Pending>, job: Job, not_before: u64) {
 
 /// Adds a job unless the same work already waits: a reconcile finds the same
 /// work every round, and must not wipe its wait after failures.
-pub fn queue_once(outbox: &mut Vec<Pending>, job: Job) {
-    if !outbox.iter().any(|p| p.job.same_work(&job)) {
+/// True when it was added.
+pub fn queue_once(outbox: &mut Vec<Pending>, job: Job) -> bool {
+    let fresh = !outbox.iter().any(|p| p.job.same_work(&job));
+    if fresh {
         outbox.push(Pending::new(job, 0));
     }
+    fresh
 }
 
 /// Records how a try went. Only the job as it was tried is touched: a newer
@@ -361,6 +364,7 @@ impl Engine {
         std::fs::create_dir_all(data_dir)?;
         let path = data_dir.join(STATE_FILE);
         let mut state = load(&path);
+        let kept = (state.version, state.device_id.clone());
         state.version = STATE_VERSION;
         let stores = state.blocked.clone();
         match device_id {
@@ -368,7 +372,10 @@ impl Engine {
             None if state.device_id.is_empty() => state.device_id = new_device_id(),
             None => {}
         }
-        save(&path, &state)?;
+        // A start that changes nothing leaves the file as it is.
+        if !path.exists() || kept != (state.version, state.device_id.clone()) {
+            save(&path, &state)?;
+        }
         let reconcile = datasets.iter().filter(|d| d.reconcile_every.is_some()).map(|d| d.name.to_string()).collect();
         Ok(Engine(Arc::new(Inner {
             path,
@@ -403,6 +410,13 @@ impl Engine {
         self.update(change).map_err(|e| eprintln!("synckit: the state file could not be saved: {e}")).ok()
     }
 
+    /// Saves the state as it is now, logging a failed write.
+    fn save_logged(&self, state: &StateFile) {
+        if let Err(e) = save(&self.0.path, state) {
+            eprintln!("synckit: the state file could not be saved: {e}");
+        }
+    }
+
     /// Keeps the stores waiting for the person in the state file.
     fn keep_blocks(&self) {
         let blocked: HashMap<String, StoreState> =
@@ -410,9 +424,7 @@ impl Engine {
         let mut state = self.0.state.lock().unwrap();
         if state.blocked != blocked {
             state.blocked = blocked;
-            if let Err(e) = save(&self.0.path, &state) {
-                eprintln!("synckit: the state file could not be saved: {e}");
-            }
+            self.save_logged(&state);
         }
     }
 
@@ -562,7 +574,7 @@ impl Engine {
                 Err(StoreError::new(Kind::Full, "The store is full."))
             } else {
                 catch_unwind(AssertUnwindSafe(|| self.0.handler.run(&tried.job)))
-                    .unwrap_or_else(|_| Err(StoreError::new(Kind::Http { status: 0 }, "The job failed unexpectedly.")))
+                    .unwrap_or_else(|_| Err(StoreError::other("The job failed unexpectedly.")))
             };
             if let (Err(e), Some(store)) = (&result, &tried.job.store) {
                 if e.kind == Kind::Full {
@@ -621,8 +633,10 @@ impl Engine {
             }
             last.insert(dataset.name, now);
             let jobs = catch_unwind(AssertUnwindSafe(|| self.0.handler.reconcile(dataset.name))).unwrap_or_default();
-            if !jobs.is_empty() {
-                self.update_logged(|outbox| jobs.into_iter().for_each(|job| queue_once(outbox, job)));
+            // The same work found again changes nothing, and writes nothing.
+            let mut state = self.0.state.lock().unwrap();
+            if jobs.into_iter().fold(false, |added, job| queue_once(&mut state.outbox, job) | added) {
+                self.save_logged(&state);
             }
         }
     }

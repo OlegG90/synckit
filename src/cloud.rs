@@ -3,6 +3,7 @@
 //! files follow. Each cloud only knows its own API.
 
 use crate::error::{Kind, StoreError};
+use crate::http;
 use crate::oauth::{self, PendingLogin, Provider, Redirect, TokenCache};
 use crate::platform::Platform;
 use crate::secret::Secret;
@@ -90,7 +91,7 @@ impl Login {
     /// an earlier account (in this order, so a sync running meanwhile can't
     /// keep the old account's token after the drop).
     fn keep(&self, refresh: &Secret) -> Result<(), StoreError> {
-        self.platform.credential_set(&self.credential_key, refresh).map_err(|e| StoreError::new(Kind::Http { status: 0 }, e))?;
+        self.platform.credential_set(&self.credential_key, refresh).map_err(StoreError::other)?;
         self.tokens.clear();
         Ok(())
     }
@@ -115,6 +116,26 @@ impl Login {
     /// The `Authorization` header for a request, wiped when dropped.
     pub(crate) fn bearer(&self) -> Result<Secret, StoreError> {
         Ok(Secret::new(format!("Bearer {}", self.access()?.expose())))
+    }
+
+    /// Sends a request with the login, and an optional content type.
+    #[cfg(any(feature = "gdrive", feature = "onedrive"))]
+    pub(crate) fn send(&self, method: &str, url: &str, content_type: Option<&str>, body: &[u8]) -> Result<http::Reply, StoreError> {
+        let bearer = self.bearer()?;
+        let mut headers = vec![("Authorization", bearer.expose())];
+        if let Some(content_type) = content_type {
+            headers.push(("Content-Type", content_type));
+        }
+        self.settle(http::send(method, url, &headers, body))
+    }
+
+    /// The answer when its status is one of `ok`, else the failure it
+    /// stands for (`what` names the call in the message).
+    pub(crate) fn expect(&self, reply: http::Reply, ok: &[u16], what: &str) -> Result<http::Reply, StoreError> {
+        match ok.contains(&reply.status) {
+            true => Ok(reply),
+            false => self.settle(Err(http::from_reply(what, &reply))),
+        }
     }
 
     /// Passes a call's outcome on; a turned-down login drops the access token,

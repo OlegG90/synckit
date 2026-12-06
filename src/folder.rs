@@ -112,10 +112,11 @@ impl Store for Folder {
         self.check(path, &when)?;
         let absent = when == Precondition::IfAbsent;
         let started = Instant::now();
+        let buffer = opendal::Buffer::from(data.to_vec());
         loop {
             let op = self.op.clone();
             let owned = path.to_string();
-            let bytes = data.to_vec();
+            let bytes = buffer.clone();
             let written = run(async move {
                 let write = op.write_with(&owned, bytes);
                 let write = if absent { write.if_not_exists(true) } else { write };

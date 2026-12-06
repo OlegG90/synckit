@@ -3,6 +3,7 @@
 //! app's own scheme (a phone). A provider is data, not code: its addresses,
 //! scopes and client come from the cloud's module and from the app.
 
+use crate::engine::now_ms;
 use crate::error::{Kind, StoreError};
 use crate::http;
 use crate::platform::Platform;
@@ -212,7 +213,7 @@ pub(crate) fn begin(provider: &Provider, platform: &dyn Platform) -> Result<Pend
         Redirect::Loopback { port, .. } => Some(bind(*port)?),
         Redirect::Scheme { pending_key, .. } => {
             let kept = Secret::new(format!("{state} {verifier} {}", now_ms()));
-            platform.credential_set(pending_key, &kept).map_err(|e| StoreError::new(Kind::Http { status: 0 }, e))?;
+            platform.credential_set(pending_key, &kept).map_err(StoreError::other)?;
             None
         }
     };
@@ -259,11 +260,6 @@ fn read_pending(kept: &str, now: u64) -> Result<(String, String), StoreError> {
     Ok((state.into(), verifier.into()))
 }
 
-/// Milliseconds since the Unix epoch.
-fn now_ms() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
-}
-
 /// A random alphanumeric string, for PKCE verifiers and sign-in states.
 pub(crate) fn random_string(len: usize) -> String {
     use rand::{distr::Alphanumeric, Rng};
@@ -284,7 +280,7 @@ struct Loopback(Vec<TcpListener>);
 /// Listens on both loopback addresses where the system has them. The port is
 /// fixed per store: it is part of the registered redirect.
 fn bind(port: u16) -> Result<Loopback, StoreError> {
-    let failed = |message: String| StoreError::new(Kind::Http { status: 0 }, message);
+    let failed = |message: String| StoreError::other(message);
     let mut listeners = Vec::new();
     let mut failure = None;
     for address in [format!("[::1]:{port}"), format!("127.0.0.1:{port}")] {

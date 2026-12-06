@@ -42,19 +42,10 @@ impl GoogleDrive {
         GoogleDrive { login: Login::new(provider(setup.clone()), platform, setup) }
     }
 
-    /// Sends a request with the login.
-    fn send(&self, method: &str, url: &str, content_type: Option<&str>, body: &[u8]) -> Result<http::Reply, StoreError> {
-        let bearer = self.login.bearer()?;
-        let mut headers = vec![("Authorization", bearer.expose())];
-        if let Some(content_type) = content_type {
-            headers.push(("Content-Type", content_type));
-        }
-        self.login.settle(http::send(method, url, &headers, body))
-    }
 
     /// A `GET` with the login.
     fn get_url(&self, url: &str) -> Result<http::Reply, StoreError> {
-        self.send("GET", url, None, &[])
+        self.login.send("GET", url, None, &[])
     }
 
     /// A file's id by its name, if there is one. Drive allows two files with
@@ -74,9 +65,7 @@ impl GoogleDrive {
             .append_pair("pageSize", &limit.to_string())
             .finish();
         let reply = self.get_url(&format!("{FILES}?{query}"))?;
-        if reply.status != 200 {
-            return self.login.settle(Err(http::from_reply("Google Drive list", &reply)));
-        }
+        let reply = self.login.expect(reply, &[200], "Google Drive list")?;
         let list = cloud::json(&reply.body, "Google Drive list")?;
         Ok(list["files"].as_array().into_iter().flatten().filter_map(|file| file["id"].as_str()).map(str::to_string).collect())
     }
@@ -135,9 +124,7 @@ impl Store for GoogleDrive {
                 query.append_pair("pageToken", token);
             }
             let reply = self.get_url(&format!("{FILES}?{}", query.finish()))?;
-            if reply.status != 200 {
-                return self.login.settle(Err(http::from_reply("Google Drive list", &reply)));
-            }
+            let reply = self.login.expect(reply, &[200], "Google Drive list")?;
             let page = cloud::json(&reply.body, "Google Drive list")?;
             for file in page["files"].as_array().into_iter().flatten() {
                 if let Some(name) = file["name"].as_str() {
@@ -160,9 +147,7 @@ impl Store for GoogleDrive {
         };
         let bearer = self.login.bearer()?;
         let reply = self.login.settle(http::send_file("GET", &format!("{FILES}/{id}?alt=media"), &[("Authorization", bearer.expose())], &[]))?;
-        if reply.status != 200 {
-            return self.login.settle(Err(http::from_reply("Google Drive download", &reply)));
-        }
+        let reply = self.login.expect(reply, &[200], "Google Drive download")?;
         let revision = Revision::of_content(&reply.body);
         Ok((reply.body, revision))
     }
@@ -179,8 +164,8 @@ impl Store for GoogleDrive {
         let content_type = if path.ends_with(".json") { "application/json" } else { "application/octet-stream" };
         let (content_type, body) = multipart_body(&metadata, data, content_type);
         let reply = match &file_id {
-            Some(id) => self.send("PATCH", &format!("{UPLOADS}/{id}?uploadType=multipart"), Some(&content_type), &body),
-            None => self.send("POST", &format!("{UPLOADS}?uploadType=multipart"), Some(&content_type), &body),
+            Some(id) => self.login.send("PATCH", &format!("{UPLOADS}/{id}?uploadType=multipart"), Some(&content_type), &body),
+            None => self.login.send("POST", &format!("{UPLOADS}?uploadType=multipart"), Some(&content_type), &body),
         }?;
         match reply.status {
             200 => Ok(Revision::of_content(data)),
@@ -193,7 +178,7 @@ impl Store for GoogleDrive {
     fn delete(&self, path: &str, when: Precondition) -> Result<(), StoreError> {
         cloud::unconditional(&when, LABEL)?;
         for id in self.find_files(path, 10)? {
-            let reply = self.send("DELETE", &format!("{FILES}/{id}"), None, &[])?;
+            let reply = self.login.send("DELETE", &format!("{FILES}/{id}"), None, &[])?;
             if !matches!(reply.status, 200 | 204 | 404) {
                 return self.login.settle(Err(http::from_reply("Google Drive delete", &reply)));
             }
@@ -203,9 +188,7 @@ impl Store for GoogleDrive {
 
     fn quota(&self) -> Result<Option<Quota>, StoreError> {
         let reply = self.get_url("https://www.googleapis.com/drive/v3/about?fields=storageQuota")?;
-        if reply.status != 200 {
-            return self.login.settle(Err(http::from_reply("Google Drive space", &reply)));
-        }
+        let reply = self.login.expect(reply, &[200], "Google Drive space")?;
         let about = cloud::json(&reply.body, "Google Drive space")?;
         // Drive sends the numbers as strings; an account without a limit has none.
         let number = |key: &str| about["storageQuota"][key].as_str().and_then(|n| n.parse().ok());

@@ -61,6 +61,11 @@ impl StoreError {
         StoreError::new(Kind::NotFound, message)
     }
 
+    /// Any other failure, with no HTTP status of its own.
+    pub fn other(message: impl Into<String>) -> Self {
+        StoreError::new(Kind::Http { status: 0 }, message)
+    }
+
     /// Something the store cannot do.
     pub fn unsupported(message: impl Into<String>) -> Self {
         StoreError::new(Kind::Unsupported, message)

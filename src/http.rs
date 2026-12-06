@@ -88,7 +88,7 @@ fn exchange(method: &str, url: &str, headers: &[(&str, &str)], body: &[u8], limi
         if carries_login && (300..400).contains(&status) {
             if let Some(next) = header("location").and_then(|to| url::Url::parse(&url).ok()?.join(&to).ok()) {
                 if origin_of(next.as_str()) != origin_of(&url) {
-                    return Err(StoreError::new(Kind::Http { status: 0 }, format!("{} sent the request on to another server", host_of(&url))));
+                    return Err(StoreError::other(format!("{} sent the request on to another server", host_of(&url))));
                 }
                 // 307 and 308 repeat the request; the others fetch the answer.
                 if !matches!(status, 307 | 308) {
@@ -104,7 +104,7 @@ fn exchange(method: &str, url: &str, headers: &[(&str, &str)], body: &[u8], limi
         let body = response.body_mut().with_config().limit(limit).read_to_vec().map_err(failed)?;
         return Ok(Reply { status, body, etag, retry_after });
     }
-    Err(StoreError::new(Kind::Http { status: 0 }, format!("{} keeps sending the request on", host_of(&url))))
+    Err(StoreError::other(format!("{} keeps sending the request on", host_of(&url))))
 }
 
 /// The failure an answer that is not a success means: "<what> failed
@@ -139,7 +139,7 @@ fn failure(error: &ureq::Error, url: &str) -> StoreError {
         ureq::Error::Timeout(ureq::Timeout::Connect) | ureq::Error::ConnectionFailed => offline(format!("{host} doesn't answer")),
         ureq::Error::Timeout(_) => offline(format!("{host} took too long to answer")),
         ureq::Error::HostNotFound => offline(format!("{host} wasn't found: check the address and the network connection")),
-        ureq::Error::TooManyRedirects => StoreError::new(Kind::Http { status: 0 }, format!("{host} keeps sending the request on")),
+        ureq::Error::TooManyRedirects => StoreError::other(format!("{host} keeps sending the request on")),
         ureq::Error::BodyExceedsLimit(_) => StoreError::data(format!("{host} sent more than SyncKit takes")),
         ureq::Error::Tls(_) | ureq::Error::Rustls(_) => certificate(),
         ureq::Error::Io(e) => match e.kind() {

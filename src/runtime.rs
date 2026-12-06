@@ -54,7 +54,7 @@ fn run_within<T: Send + 'static>(future: impl Future<Output = Result<T, StoreErr
         let answered = tokio::time::timeout(limit, future).await.unwrap_or_else(|_| Err(StoreError::offline("The store took too long to answer.")));
         let _ = answer.send(answered);
     });
-    wait.recv().unwrap_or_else(|_| Err(StoreError::new(crate::Kind::Http { status: 0 }, "The store's request broke off.")))
+    wait.recv().unwrap_or_else(|_| Err(StoreError::other("The store's request broke off.")))
 }
 
 #[cfg(test)]
