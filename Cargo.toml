@@ -1,0 +1,41 @@
+[package]
+name = "synckit"
+version = "0.1.0"
+description = "Synchronisation between one person's devices, as an add-on for Tauri apps"
+authors = ["OlegG90"]
+license = "MIT"
+repository = "https://github.com/OlegG90/synckit"
+edition = "2021"
+rust-version = "1.85"
+# The spikes are separate packages with their own lock files.
+exclude = ["spikes"]
+
+[features]
+default = ["webdav", "folder"]
+# A WebDAV server (a NAS): OpenDAL for reading, SyncKit's own conditional PUT.
+webdav = ["opendal/services-webdav", "dep:opendal-http-transport-reqwest"]
+# A folder: a local path or a UNC path to a network share.
+folder = ["opendal/services-fs"]
+
+[dependencies]
+# Default features pull reqwest with rustls on aws-lc-rs; the apps use rustls
+# on ring, so SyncKit takes the transport without a provider and installs ring.
+opendal = { version = "0.59.5", default-features = false, features = ["executors-tokio", "auto-register-services", "http-transport-reqwest-rustls-no-provider"] }
+opendal-http-transport-reqwest = { version = "0.59.5", default-features = false, features = ["rustls-no-provider"], optional = true }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+# The runtime OpenDAL's futures run on: SyncKit's own, one thread.
+tokio = { version = "1", features = ["rt-multi-thread", "time"] }
+# SyncKit's own requests (the conditional PUT, quotas; the clouds' APIs), the same client as the apps.
+ureq = { version = "3", default-features = false, features = ["rustls", "gzip"] }
+url = "2.5"
+base64 = "0.23"
+sha2 = "0.10"
+zeroize = "1"
+
+[dev-dependencies]
+tempfile = "3"
+# A WebDAV server in the test process (spec §9: a local dav-server always).
+dav-server = { version = "0.12", default-features = false, features = ["localfs"] }
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "macros"] }

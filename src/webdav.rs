@@ -1,0 +1,376 @@
+//! A WebDAV server as a store (spec §4.2, §4.5): OpenDAL reads, lists and
+//! deletes; SyncKit sends the conditional `PUT` itself, as OpenDAL's webdav
+//! service refuses conditional writes while the server enforces them.
+//!
+//! Apache hands out a weak ETag for a file under a second old, and `If-Match`
+//! compares strongly, so a weak tag is never written against as it is: the
+//! file is asked again until its tag is strong.
+
+use crate::dal;
+use crate::error::{Kind, StoreError};
+use crate::http;
+use crate::runtime::run;
+use crate::secret::Secret;
+use crate::store::{sha256_hex, Caps, Conditional, Entry, Precondition, Quota, Revision, Store};
+use opendal::{services, Operator};
+use std::time::Duration;
+
+/// How long a weak tag is given to settle before it is asked again.
+const SETTLE: Duration = Duration::from_millis(1500);
+/// How many times a weak tag is asked again before the write waits for later.
+const SETTLE_TRIES: u32 = 3;
+
+/// What a WebDAV store is set up with.
+#[derive(Debug, Clone)]
+pub struct WebDavConfig {
+    /// The folder on the server, as a URL: `http://nas:5000/Sync/Books`.
+    pub address: String,
+    pub user: String,
+    pub password: Secret,
+}
+
+/// A folder on a WebDAV server.
+pub struct WebDav {
+    op: Operator,
+    /// The folder's URL, ending in `/`.
+    base: String,
+    /// The `Authorization` header, if there is a login.
+    auth: Option<Secret>,
+}
+
+impl WebDav {
+    /// Sets the store up. Plain `http://` is taken only to a host at home
+    /// (spec §4.5); nothing is asked of the server yet.
+    pub fn new(config: &WebDavConfig) -> Result<WebDav, String> {
+        let url = url::Url::parse(config.address.trim()).map_err(|_| "The WebDAV address is not a URL.".to_string())?;
+        let host = url.host_str().ok_or("The WebDAV address has no server.")?;
+        match url.scheme() {
+            "https" => {}
+            "http" if http::plain_http_allowed(host) => {}
+            "http" => return Err(format!("{host} is not on the home network or Tailscale: use https, so the password never travels in the clear.")),
+            _ => return Err("The WebDAV address must start with http:// or https://.".into()),
+        }
+        if url.query().is_some() || url.fragment().is_some() {
+            return Err("The WebDAV address can't carry a query.".into());
+        }
+        let root = format!("{}/", url.path().trim_end_matches('/'));
+        let endpoint = url[..url::Position::BeforePath].to_string();
+        let mut builder = services::Webdav::default().endpoint(&endpoint).root(&root);
+        let auth = if config.user.is_empty() {
+            None
+        } else {
+            builder = builder.username(&config.user).password(config.password.expose());
+            Some(Secret::new(http::basic(&config.user, config.password.expose())))
+        };
+        let op = Operator::new(builder).map_err(|e| e.to_string())?;
+        Ok(WebDav { op, base: format!("{endpoint}{root}"), auth })
+    }
+
+    /// The URL of a file under the folder, each part escaped.
+    fn url_of(&self, path: &str) -> String {
+        let escaped: Vec<String> = path.split('/').map(|part| url::form_urlencoded::byte_serialize(part.as_bytes()).collect::<String>().replace('+', "%20")).collect();
+        format!("{}{}", self.base, escaped.join("/"))
+    }
+
+    /// A request of SyncKit's own, with the login.
+    fn send(&self, method: &str, path: &str, headers: &[(&str, &str)], body: &[u8]) -> Result<http::Reply, StoreError> {
+        let mut all: Vec<(&str, &str)> = headers.to_vec();
+        if let Some(auth) = &self.auth {
+            all.push(("Authorization", auth.expose()));
+        }
+        http::send(method, &self.url_of(path), &all, body)
+    }
+
+    /// An OpenDAL failure as a store failure.
+    fn error(what: &str) -> impl Fn(opendal::Error) -> StoreError + '_ {
+        move |e| dal::error(e, "WebDAV", what, Kind::SignIn)
+    }
+
+    /// The file's current ETag, if the server gives one.
+    fn etag(&self, path: &str) -> Result<Option<String>, StoreError> {
+        let op = self.op.clone();
+        let path = path.to_string();
+        run(async move { Ok(op.stat(&path).await.map_err(WebDav::error("stat"))?.etag().map(str::to_string)) })
+    }
+
+    /// The strong tag a revision stands for right now, to write against; `Changed`
+    /// when the file moved on from it, `Busy` when its tag never settled.
+    fn strong_tag(&self, path: &str, revision: &Revision) -> Result<String, StoreError> {
+        let changed = || StoreError::new(Kind::Changed, format!("{path} changed on the WebDAV server"));
+        match revision {
+            Revision::Strong(tag) => Ok(tag.clone()),
+            // The content is the revision: the file's tag stands for it while the bytes match.
+            Revision::Hash(hash) => {
+                let (bytes, current) = self.get(path).map_err(|e| if e.kind == Kind::NotFound { changed() } else { e })?;
+                if sha256_hex(&bytes) != *hash {
+                    return Err(changed());
+                }
+                match current {
+                    Revision::Strong(tag) => Ok(tag),
+                    Revision::Weak(tag) => self.strong_tag(path, &Revision::Weak(tag)),
+                    Revision::Hash(_) => Err(StoreError::unsupported("The WebDAV server gives no ETags, so a write can't be conditional.")),
+                }
+            }
+            // The same tag without `W/` once the file has settled, unless it changed meanwhile.
+            Revision::Weak(weak) => {
+                for _ in 0..SETTLE_TRIES {
+                    match self.etag(path)?.as_deref().map(Revision::from_etag) {
+                        Some(Revision::Strong(tag)) if tag == *weak => return Ok(tag),
+                        Some(Revision::Weak(tag)) if tag == *weak => std::thread::sleep(SETTLE),
+                        _ => return Err(changed()),
+                    }
+                }
+                Err(StoreError::new(Kind::Busy, format!("{path} has not settled on the WebDAV server yet")))
+            }
+        }
+    }
+
+    /// The condition header a precondition needs.
+    fn condition(&self, path: &str, when: &Precondition) -> Result<Option<(&'static str, String)>, StoreError> {
+        Ok(match when {
+            Precondition::None => None,
+            Precondition::IfAbsent => Some(("If-None-Match", "*".to_string())),
+            Precondition::IfMatch(revision) => Some(("If-Match", self.strong_tag(path, revision)?)),
+        })
+    }
+
+    /// Makes the folders a file needs, the root among them.
+    fn make_parents(&self, path: &str) -> Result<(), StoreError> {
+        let parent = path.rsplit_once('/').map_or("", |(dir, _)| dir);
+        let op = self.op.clone();
+        let dir = format!("{parent}/").trim_start_matches('/').to_string();
+        let dir = if dir.is_empty() { "/".to_string() } else { dir };
+        run(async move { op.create_dir(&dir).await.map_err(WebDav::error("create folder")) })
+    }
+
+    /// One `PUT`: the revision it made, or the answer that refused it.
+    fn put_once(&self, path: &str, data: &[u8], condition: &Option<(&'static str, String)>) -> Result<Result<Revision, http::Reply>, StoreError> {
+        let mut headers = vec![("Content-Type", "application/octet-stream")];
+        if let Some((name, value)) = condition {
+            headers.push((name, value.as_str()));
+        }
+        let reply = self.send("PUT", path, &headers, data)?;
+        if !(200..300).contains(&reply.status) {
+            return Ok(Err(reply));
+        }
+        let etag = match reply.etag {
+            Some(etag) => Some(etag),
+            None => self.etag(path)?,
+        };
+        Ok(Ok(etag.map_or_else(|| Revision::Hash(sha256_hex(data)), |etag| Revision::from_etag(&etag))))
+    }
+}
+
+impl Store for WebDav {
+    fn id(&self) -> &'static str {
+        "webdav"
+    }
+
+    fn label(&self) -> &'static str {
+        "WebDAV"
+    }
+
+    fn caps(&self) -> Caps {
+        Caps { conditional: Conditional::Atomic, quota: true, needs_network: true }
+    }
+
+    fn list(&self, dir: &str) -> Result<Vec<Entry>, StoreError> {
+        let op = self.op.clone();
+        let dir = if dir.is_empty() { "/".to_string() } else { format!("{}/", dir.trim_end_matches('/')) };
+        let listed = run(async move { op.list(&dir).await.map_err(WebDav::error("list")) });
+        let entries = match listed {
+            Err(e) if e.kind == Kind::NotFound => return Ok(Vec::new()),
+            listed => listed?,
+        };
+        Ok(entries
+            .into_iter()
+            .filter(|e| e.metadata().is_file())
+            .map(|e| Entry {
+                name: e.name().to_string(),
+                revision: e.metadata().etag().map(Revision::from_etag),
+                size: e.metadata().content_length(),
+            })
+            .collect())
+    }
+
+    fn get(&self, path: &str) -> Result<(Vec<u8>, Revision), StoreError> {
+        let etag = self.etag(path)?;
+        let op = self.op.clone();
+        let owned = path.to_string();
+        // Read against a strong tag, so the bytes are the revision named.
+        let strong = etag.as_deref().map(Revision::from_etag).and_then(|r| match r {
+            Revision::Strong(tag) => Some(tag),
+            _ => None,
+        });
+        let match_tag = strong.clone();
+        let bytes = run(async move {
+            let read = match &match_tag {
+                Some(tag) => op.read_with(&owned).if_match(tag).await,
+                None => op.read(&owned).await,
+            };
+            Ok(read.map_err(WebDav::error("download"))?.to_vec())
+        })?;
+        let revision = match etag {
+            Some(etag) => Revision::from_etag(&etag),
+            None => Revision::Hash(sha256_hex(&bytes)),
+        };
+        Ok((bytes, revision))
+    }
+
+    fn put(&self, path: &str, data: &[u8], when: Precondition) -> Result<Revision, StoreError> {
+        let condition = self.condition(path, &when)?;
+        let refused = match self.put_once(path, data, &condition)? {
+            Ok(revision) => return Ok(revision),
+            Err(reply) => reply,
+        };
+        // A folder that isn't there yet: 409 from most servers, 404 from some,
+        // and from some a 412 to a create, as if the file were there.
+        let missing_folder = match refused.status {
+            404 | 409 => true,
+            412 => when == Precondition::IfAbsent && self.etag(path).is_err_and(|e| e.kind == Kind::NotFound),
+            _ => false,
+        };
+        if missing_folder {
+            self.make_parents(path)?;
+            return self.put_once(path, data, &condition)?.map_err(|reply| http::from_reply("WebDAV upload", &reply));
+        }
+        Err(http::from_reply("WebDAV upload", &refused))
+    }
+
+    fn delete(&self, path: &str, when: Precondition) -> Result<(), StoreError> {
+        match when {
+            Precondition::None => {
+                let op = self.op.clone();
+                let path = path.to_string();
+                run(async move { op.delete(&path).await.map_err(WebDav::error("delete")) })
+            }
+            Precondition::IfAbsent => Err(StoreError::unsupported("A delete can't wait for a file to be absent.")),
+            Precondition::IfMatch(revision) => {
+                let tag = self.strong_tag(path, &revision)?;
+                let reply = self.send("DELETE", path, &[("If-Match", &tag)], &[])?;
+                if (200..300).contains(&reply.status) {
+                    Ok(())
+                } else {
+                    Err(http::from_reply("WebDAV delete", &reply))
+                }
+            }
+        }
+    }
+
+    fn quota(&self) -> Result<Option<Quota>, StoreError> {
+        let body = br#"<?xml version="1.0" encoding="utf-8"?><D:propfind xmlns:D="DAV:"><D:prop><D:quota-used-bytes/><D:quota-available-bytes/></D:prop></D:propfind>"#;
+        let reply = self.send("PROPFIND", "", &[("Depth", "0"), ("Content-Type", "application/xml")], body)?;
+        if reply.status != 207 {
+            return Err(http::from_reply("WebDAV quota", &reply));
+        }
+        let xml = String::from_utf8_lossy(&reply.body);
+        Ok(match (number_in(&xml, "quota-used-bytes"), number_in(&xml, "quota-available-bytes")) {
+            (Some(used), Some(available)) => Some(Quota { used, total: used.saturating_add(available) }),
+            _ => None,
+        })
+    }
+}
+
+/// The number inside the first `<…:name>` element of a PROPFIND answer, whatever
+/// its namespace prefix.
+fn number_in(xml: &str, name: &str) -> Option<u64> {
+    let start = xml.find(&format!("{name}>"))? + name.len() + 1;
+    let end = start + xml[start..].find('<')?;
+    xml[start..end].trim().parse().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A WebDAV server on a free local port, serving a temporary folder, for
+    /// as long as the returned folder lives.
+    pub(crate) fn serve() -> (tempfile::TempDir, String) {
+        use dav_server::{fakels::FakeLs, localfs::LocalFs, DavHandler};
+        let dir = tempfile::tempdir().unwrap();
+        let dav = DavHandler::builder().filesystem(LocalFs::new(dir.path(), false, false, false)).locksystem(FakeLs::new()).build_handler();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}/sync", listener.local_addr().unwrap());
+        listener.set_nonblocking(true).unwrap();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            runtime.block_on(async move {
+                let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                loop {
+                    let Ok((stream, _)) = listener.accept().await else { continue };
+                    let dav = dav.clone();
+                    tokio::spawn(async move {
+                        let io = hyper_util::rt::TokioIo::new(stream);
+                        let service = hyper::service::service_fn(move |request| {
+                            let dav = dav.clone();
+                            async move { Ok::<_, std::convert::Infallible>(dav.handle(request).await) }
+                        });
+                        let _ = hyper::server::conn::http1::Builder::new().serve_connection(io, service).await;
+                    });
+                }
+            });
+        });
+        (dir, address)
+    }
+
+    fn store(address: &str) -> WebDav {
+        WebDav::new(&WebDavConfig { address: address.into(), user: String::new(), password: Secret::new("") }).unwrap()
+    }
+
+    #[test]
+    fn writes_reads_lists_and_deletes() {
+        let (dir, address) = serve();
+        let store = store(&address);
+        assert!(store.list("").unwrap().is_empty(), "a folder not made yet lists nothing");
+        let first = store.put("positions-pc.json", b"{}", Precondition::None).unwrap();
+        assert!(dir.path().join("sync/positions-pc.json").is_file(), "the folder was made");
+        store.put("Author Name/book-fp-A b.epub", b"book", Precondition::None).unwrap();
+        let listed = store.list("").unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!((listed[0].name.as_str(), listed[0].size), ("positions-pc.json", 2));
+        assert_eq!(store.list("Author Name").unwrap()[0].name, "book-fp-A b.epub");
+        let (bytes, revision) = store.get("positions-pc.json").unwrap();
+        assert_eq!((bytes, revision.clone()), (b"{}".to_vec(), first));
+        assert_eq!(store.get("missing.json").unwrap_err().kind, Kind::NotFound);
+        store.delete("positions-pc.json", Precondition::None).unwrap();
+        assert_eq!(store.get("positions-pc.json").unwrap_err().kind, Kind::NotFound);
+    }
+
+    #[test]
+    fn conditional_writes_are_the_servers() {
+        let (_dir, address) = serve();
+        let store = store(&address);
+        let first = store.put("db.kdbx", b"one", Precondition::IfAbsent).unwrap();
+        assert_eq!(store.put("db.kdbx", b"again", Precondition::IfAbsent).unwrap_err().kind, Kind::Changed);
+        let second = store.put("db.kdbx", b"two", Precondition::IfMatch(first.clone())).unwrap();
+        assert_ne!(first, second);
+        assert_eq!(store.put("db.kdbx", b"three", Precondition::IfMatch(first.clone())).unwrap_err().kind, Kind::Changed);
+        let by_content = store.put("db.kdbx", b"three", Precondition::IfMatch(Revision::of_content(b"two"))).unwrap();
+        assert_eq!(store.delete("db.kdbx", Precondition::IfMatch(second)).unwrap_err().kind, Kind::Changed);
+        store.delete("db.kdbx", Precondition::IfMatch(by_content)).unwrap();
+    }
+
+    #[test]
+    fn a_server_that_is_off_is_offline() {
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let store = store(&format!("http://{closed}/sync"));
+        assert_eq!(store.list("").unwrap_err().kind, Kind::Offline);
+        assert_eq!(store.put("a", b"a", Precondition::None).unwrap_err().kind, Kind::Offline);
+    }
+
+    #[test]
+    fn plain_http_is_refused_away_from_home() {
+        let config = |address: &str| WebDavConfig { address: address.into(), user: "me".into(), password: Secret::new("pw") };
+        assert!(WebDav::new(&config("http://nas.example.org/dav")).is_err());
+        assert!(WebDav::new(&config("https://nas.example.org/dav")).is_ok());
+        assert!(WebDav::new(&config("http://nas:5000/dav")).is_ok());
+        assert!(WebDav::new(&config("ftp://nas/dav")).is_err());
+    }
+
+    #[test]
+    fn quotas_are_read_whatever_the_prefix() {
+        let xml = r#"<d:multistatus xmlns:d="DAV:"><d:response><d:propstat><d:prop><d:quota-used-bytes>100</d:quota-used-bytes><d:quota-available-bytes> 900 </d:quota-available-bytes></d:prop></d:propstat></d:response></d:multistatus>"#;
+        assert_eq!((number_in(xml, "quota-used-bytes"), number_in(xml, "quota-available-bytes")), (Some(100), Some(900)));
+        assert_eq!(number_in("<multistatus/>", "quota-used-bytes"), None);
+    }
+}
