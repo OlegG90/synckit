@@ -34,8 +34,10 @@ pub enum Redirect {
     /// `http://localhost:<port><path>`, heard on `::1` and `127.0.0.1` only.
     Loopback { port: u16, path: &'static str },
     /// The app's own scheme (`com.example.app:/oauth2redirect`), caught by an
-    /// intent filter; the app hands the answer over.
-    Scheme(String),
+    /// intent filter; the app hands the answer over. The sign-in waits under
+    /// `pending_key` in the credential store, as the app may be ended while
+    /// the browser is open.
+    Scheme { uri: String, pending_key: String },
 }
 
 impl Redirect {
@@ -43,7 +45,7 @@ impl Redirect {
     pub fn uri(&self) -> String {
         match self {
             Redirect::Loopback { port, path } => format!("http://localhost:{port}{path}"),
-            Redirect::Scheme(uri) => uri.clone(),
+            Redirect::Scheme { uri, .. } => uri.clone(),
         }
     }
 }
@@ -196,15 +198,14 @@ pub struct PendingLogin {
 }
 
 /// Starts a sign-in. A loopback redirect listens now, so the browser always
-/// lands; a scheme redirect keeps the sign-in under `pending_key` in the
-/// credential store, as the app may be ended while the browser is open.
-pub(crate) fn begin(provider: &Provider, platform: &dyn Platform, pending_key: &str) -> Result<PendingLogin, StoreError> {
+/// lands; a scheme redirect keeps the sign-in in the credential store.
+pub(crate) fn begin(provider: &Provider, platform: &dyn Platform) -> Result<PendingLogin, StoreError> {
     let verifier = random_string(64);
     let state = random_string(16);
     let url = provider.auth_url(&challenge(&verifier), &state);
     let listener = match &provider.redirect {
         Redirect::Loopback { port, .. } => Some(bind(*port)?),
-        Redirect::Scheme(_) => {
+        Redirect::Scheme { pending_key, .. } => {
             let kept = Secret::new(format!("{state} {verifier} {}", now_ms()));
             platform.credential_set(pending_key, &kept).map_err(|e| StoreError::new(Kind::Http { status: 0 }, e))?;
             None
@@ -223,7 +224,10 @@ pub(crate) fn finish(provider: &Provider, login: PendingLogin, kept: Option<Secr
 
 /// Finishes a scheme sign-in with the address the browser came back to; the
 /// waiting sign-in is used once, even when it fails.
-pub(crate) fn finish_answer(provider: &Provider, platform: &dyn Platform, pending_key: &str, answer: &str, kept: Option<Secret>) -> Result<Secret, StoreError> {
+pub(crate) fn finish_answer(provider: &Provider, platform: &dyn Platform, answer: &str, kept: Option<Secret>) -> Result<Secret, StoreError> {
+    let Redirect::Scheme { pending_key, .. } = &provider.redirect else {
+        return Err(StoreError::unsupported("This sign-in comes back on a loopback address."));
+    };
     let waiting = platform.credential_get(pending_key).ok_or_else(|| sign_in("login: no sign-in is waiting"))?;
     platform.credential_delete(pending_key);
     let (state, verifier) = read_pending(waiting.expose(), now_ms())?;
@@ -394,7 +398,7 @@ mod tests {
 
     #[test]
     fn token_requests_name_the_client_its_secret_and_the_scope() {
-        let form = provider(Redirect::Scheme("app:/cb".into())).token_form(&[("grant_type", "refresh_token"), ("refresh_token", "r")]);
+        let form = provider(Redirect::Scheme { uri: "app:/cb".into(), pending_key: "cloud-login".into() }).token_form(&[("grant_type", "refresh_token"), ("refresh_token", "r")]);
         assert_eq!(form, "client_id=client&grant_type=refresh_token&refresh_token=r&client_secret=shh&scope=files+offline");
     }
 

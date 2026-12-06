@@ -20,8 +20,6 @@ pub struct CloudSetup {
     pub redirect: Redirect,
     /// The credential key the refresh token is kept under.
     pub credential_key: String,
-    /// The credential key a sign-in on the app's scheme waits under.
-    pub pending_key: String,
 }
 
 /// A cloud: a store with a sign-in.
@@ -36,14 +34,13 @@ pub struct Login {
     provider: Provider,
     platform: Arc<dyn Platform>,
     credential_key: String,
-    pending_key: String,
     tokens: TokenCache,
 }
 
 impl Login {
     /// The login for a provider, in the app's setup.
     pub(crate) fn new(provider: Provider, platform: Arc<dyn Platform>, setup: CloudSetup) -> Self {
-        Login { provider, platform, credential_key: setup.credential_key, pending_key: setup.pending_key, tokens: TokenCache::new() }
+        Login { provider, platform, credential_key: setup.credential_key, tokens: TokenCache::new() }
     }
 
     /// Whether a refresh token is kept (a sign-in happened).
@@ -58,7 +55,7 @@ impl Login {
         if self.provider.client_id.is_empty() {
             return Err(StoreError::unsupported(format!("{} is not set up: the app gave no client id.", self.provider.label)));
         }
-        oauth::begin(&self.provider, self.platform.as_ref(), &self.pending_key)
+        oauth::begin(&self.provider, self.platform.as_ref())
     }
 
     /// Waits for the browser on the loopback address and keeps the login.
@@ -70,7 +67,7 @@ impl Login {
     /// Finishes a sign-in on the app's scheme with the address the browser
     /// came back to, and keeps the login.
     pub fn finish_answer(&self, answer: &str) -> Result<(), StoreError> {
-        let refresh = oauth::finish_answer(&self.provider, self.platform.as_ref(), &self.pending_key, answer, self.kept())?;
+        let refresh = oauth::finish_answer(&self.provider, self.platform.as_ref(), answer, self.kept())?;
         self.keep(&refresh)
     }
 
@@ -78,7 +75,9 @@ impl Login {
     /// access token. The cloud's files stay where they are.
     pub fn disconnect(&self) {
         self.platform.credential_delete(&self.credential_key);
-        self.platform.credential_delete(&self.pending_key);
+        if let Redirect::Scheme { pending_key, .. } = &self.provider.redirect {
+            self.platform.credential_delete(pending_key);
+        }
         self.tokens.clear();
     }
 
@@ -204,7 +203,6 @@ pub(crate) mod tests {
             client_secret: None,
             redirect: Redirect::Loopback { port: 0, path: "/cloud" },
             credential_key: "cloud".into(),
-            pending_key: "cloud-login".into(),
         }
     }
 
@@ -218,6 +216,22 @@ pub(crate) mod tests {
         assert!(login.connected());
         login.disconnect();
         assert!(platform.0.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_sign_in_on_the_app_scheme_waits_in_the_credential_store_once() {
+        let platform = Arc::new(MemPlatform::default());
+        let mut scheme = setup("key");
+        scheme.redirect = Redirect::Scheme { uri: "app:/cb".into(), pending_key: "cloud-login".into() };
+        let login = Login::new(provider(scheme.clone()), platform.clone(), scheme);
+        let url = login.begin().unwrap().url;
+        assert!(platform.0.lock().unwrap().contains_key("cloud-login"));
+        let state = url::Url::parse(&url).unwrap().query_pairs().find(|(k, _)| k == "state").unwrap().1.into_owned();
+        // A refusal in the browser still uses the waiting sign-in up.
+        let refused = login.finish_answer(&format!("app:/cb?error=access_denied&state={state}"));
+        assert_eq!(refused.unwrap_err().kind, Kind::SignIn);
+        assert!(!platform.0.lock().unwrap().contains_key("cloud-login"));
+        assert_eq!(login.finish_answer("app:/cb?code=c&state=s").unwrap_err().kind, Kind::SignIn);
     }
 
     #[test]
