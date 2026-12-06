@@ -3,6 +3,8 @@
 //! folder, and the clouds (Dropbox, Google Drive, OneDrive) with their
 //! sign-in, behind one interface and one kind of error.
 
+mod classes;
+mod engine;
 mod error;
 mod platform;
 mod secret;
@@ -29,6 +31,8 @@ mod runtime;
 #[cfg(feature = "webdav")]
 mod webdav;
 
+pub use classes::{download_blob, members, own_members, record_member, registers, write_own, Format, Json, Layout, Member, Register};
+pub use engine::{now_ms, Action, Dataset, Engine, Event, Handler, Job, Pending, StoreState, MAX_ATTEMPTS, STATE_FILE};
 pub use error::{Kind, StoreError};
 pub use platform::{Network, Platform};
 pub use secret::Secret;
