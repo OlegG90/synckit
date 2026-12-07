@@ -15,6 +15,8 @@ a cargo feature per store (spec §3); `spikes/` holds the probes the spec relies
 | Path | What |
 |---|---|
 | `docs/spec.md` | The specification (behaviour, interfaces, adoption steps, open questions) |
+| `docs/consumers.md` | The apps that use SyncKit: tag, features, datasets, the API they rely on |
+| `.github/ISSUE_TEMPLATE/app-request.md` | The form an app's request comes in |
 | `src/store.rs`, `error.rs` | The `Store` interface and its one error type |
 | `src/webdav.rs`, `folder.rs`, `dal.rs` | WebDAV and a folder, over OpenDAL |
 | `src/cloud.rs`, `dropbox.rs`, `gdrive.rs`, `onedrive.rs`, `oauth.rs`, `http.rs` | The clouds and their sign-in |
@@ -36,6 +38,29 @@ a cargo feature per store (spec §3); `spikes/` holds the probes the spec relies
 - **NAS first, clouds as extras.** New stores are written only here, never inside an app.
 - **Nothing is silently lost:** no write over another device's unseen write, no overwrite of a file that
   cannot be read, deletions are records.
+
+## Changes an app asks for
+
+Most changes start in one app's work. They are designed here, for every app in
+[docs/consumers.md](docs/consumers.md), not for the one that asked.
+
+- **Work on SyncKit happens in this repository,** in a session or by an agent started here. A session in
+  an app does not edit SyncKit (its checkout, a path dependency or Cargo's git cache); it files an issue
+  with the *Request from an app* form and keeps a workaround in the app meanwhile.
+- **Restate the request as a capability** before designing it. If it cannot be said without the app's
+  words (books, catalogs, KOSync, databases, entries, KeePass), the request is about the app, and the
+  answer is a hook or a setting the app fills in, not a feature here.
+- **Names test:** code, doc comments and the spec carry no app's terms. Tests may use made-up app-like
+  data.
+- **Second app test:** a feature goes in when two apps need it, or the spec already plans it for a
+  second one. Until then, prefer the smallest extension point (a hook, a trait method with a default,
+  a field in `Dataset` or the platform) that lets the asking app do it itself.
+- **Prefer additive changes.** A breaking change to the API, a layout or a credential key comes with a
+  new minor version (0.x) and the migration in every app listed, named in the PR.
+- **The PR has an *Apps* section:** for each app in `docs/consumers.md`, what changes for it (nothing, a
+  new option, a required change), and the request's issue (`Closes #n`).
+- Record design decisions that change what SyncKit promises in the spec, in the same branch; the
+  maintainer's decisions log (see `CLAUDE.md`) gets one line per decision.
 
 ## Rules
 
@@ -68,7 +93,8 @@ Every change goes through a branch and a pull request; nothing is committed to `
 4. **Review** the branch diff for bugs against the spec, and fix what the review confirms.
 5. **Simplify:** a quality pass over the diff, with no change in behaviour.
 6. **Pull request** against `main`: what changed and why, how it was verified (tests, probes against
-   which servers), and anything breaking for the apps (a changed interface, layout or credential key).
+   which servers), and the *Apps* section (see *Changes an app asks for*): anything breaking for the
+   apps (a changed interface, layout or credential key).
 7. **Merging is the maintainer's call.** Before anything that depends on a merge (a tag, deleting a
    branch), check that `gh pr view <n> --json state` says `MERGED`. After the merge: sync `main` and
    delete the branch, locally and on GitHub.

@@ -12,6 +12,11 @@
   chat or put them on a command line.
 - To read what a probe printed in the maintainer's terminal, use the Terminal panel tools; if the panel
   shows nothing, ask them to paste the output.
+- A request from an app (an issue made with the *Request from an app* form, or a brief from an app's
+  session) is weighed as SyncKit's maintainer: read `docs/consumers.md` first, restate the request as a
+  capability, and say which of the tests in *Changes an app asks for* it passes before designing it. The
+  user-level agent `synckit-steward` gives a read-only verdict of this kind; app sessions use it to
+  write the issue.
 - Edit files with the Edit / Write tools, or with Python scripts written to a file and then run. Inline
   heredocs break on quotes and backslashes in the code.
 
