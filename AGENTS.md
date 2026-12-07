@@ -23,7 +23,7 @@ a cargo feature per store (spec §3); `spikes/` holds the probes the spec relies
 | `src/engine.rs`, `classes.rs` | The background engine and the data classes' files and merge rules |
 | `src/platform.rs`, `runtime.rs`, `secret.rs` | What the app gives (credentials, network, browser), the async runtime, secrets |
 | `src/fake.rs` | A store in memory with faults on demand, for tests |
-| `.github/workflows/ci.yml` | CI: Windows x64 and ARM64 tests, clippy, an Android build, `cargo audit` |
+| `.github/workflows/ci.yml` | CI: Windows x64 and ARM64 tests, clippy, an Android build, `cargo audit`, and each app in `docs/consumers.md` built and tested against the PR |
 | `spikes/opendal-probe` | Probes a store: `webdav-local`, `webdav <url>`, `fs <dir>` |
 | `spikes/size-probe` | What OpenDAL adds to a release binary |
 | `spikes/android-check` | `cargo check` of OpenDAL for `aarch64-linux-android` without the NDK |
@@ -57,6 +57,10 @@ Most changes start in one app's work. They are designed here, for every app in
   a field in `Dataset` or the platform) that lets the asking app do it itself.
 - **Prefer additive changes.** A breaking change to the API, a layout or a credential key comes with a
   new minor version (0.x) and the migration in every app listed, named in the PR.
+- **CI builds every app against the PR:** the *App* jobs in `.github/workflows/ci.yml` check out each
+  app's `main`, patch its `synckit` dependency to the PR (merged into `main`) and run its tests. A red one means
+  the change breaks that app: make it additive, or, for a break that is meant, say so in the *Apps*
+  section with the app's migration; the job stays red until the app has moved.
 - **The PR has an *Apps* section:** for each app in `docs/consumers.md`, what changes for it (nothing, a
   new option, a required change), and the request's issue (`Closes #n`).
 - Record design decisions that change what SyncKit promises in the spec, in the same branch; the

@@ -2,7 +2,8 @@
 
 Every change to SyncKit is weighed against each app below, not only the app that asked for it. Keep this
 list current: an app that moves to a new tag, takes a new feature or starts using another part of the API
-updates its row in the same PR that does it here, or in a follow-up PR right after.
+updates its row in the same PR that does it here, or in a follow-up PR right after. CI builds and tests
+each app that depends on SyncKit against every PR (the *App* jobs in `.github/workflows/ci.yml`).
 
 | App | Repository | Tag | Features | Adoption step (spec §10) |
 |---|---|---|---|---|
@@ -30,3 +31,5 @@ updates its row in the same PR that does it here, or in a follow-up PR right aft
   hook. A database synced with a cloud keeps the app's code until step 4.
 - **What SyncKit must not assume:** that every change fans out to every store (one store per database),
   or that the app can always read its data (a locked database answers `Defer`).
+- **CI:** not built yet, since it does not depend on SyncKit; the *App* matrix in `ci.yml` holds its row
+  commented out, to fill in with step 3.
