@@ -43,14 +43,19 @@ app ──(adapter: schema, hooks, status view)──▶ SyncKit
 ```
 
 - **One crate, `synckit`**, with a cargo feature per store: `webdav`, `folder`, `dropbox`, `gdrive`,
-  `onedrive`. The platform document store (Android SAF) is implemented by the app through a trait (§4.6).
-- **Threading.** SyncKit runs on **its own worker thread** with a private single-threaded tokio runtime
-  (the store layer is async, on OpenDAL). The app-facing API is synchronous and never blocks on the network:
-  calls queue work or read a snapshot. A panic or hang in the worker is contained there; the app keeps
-  working and sees the store in an error state.
-- **The app depends on SyncKit only through an adapter module** behind the app's own `sync` cargo feature.
-  The app's core never names a SyncKit type. Building the app without `sync` must compile, pass the app's
-  tests and run every main function (§7.4).
+  `onedrive` (all on by default). Without any of them SyncKit is the engine and the data classes alone, with
+  no network code. The platform document store (Android SAF) is implemented by the app through a trait (§4.6).
+- **Threading.** The engine runs on **its own worker thread**. Stores are synchronous to their callers; the
+  ones built on OpenDAL hand each call to SyncKit's private tokio runtime (one worker thread, made on first
+  use) and wait for it, so they work the same from a plain thread and from a thread of the app's own runtime.
+  The app-facing engine API never blocks on the network: calls queue work or read a snapshot. A panic in a
+  store call is a failure of that call, never of the caller, and a store that stops answering fails the
+  call as `Offline` (OpenDAL calls: 60 s for a call that moves no file, 30 s without a byte during a
+  transfer; HTTP: 60 s; any call: 30 min at most), so a round always ends.
+- **The app depends on SyncKit through adapter modules.** Its stores (and their network code) come in behind
+  the app's own `sync` cargo feature; building the app without `sync` must compile, pass the app's tests and
+  run every main function (§7.4). An app whose own transport needs the engine anyway (Book Reader's KOSync)
+  links the engine in every build.
 - **State of its own.** SyncKit keeps its outbox, revisions, device id and last results in
   `synckit.json` in a folder the app names (§5.6). The app's data never lives there.
 
@@ -58,24 +63,26 @@ app ──(adapter: schema, hooks, status view)──▶ SyncKit
 
 ### 4.1 The store interface
 
-Internal to SyncKit (`pub(crate)`); apps choose stores by id and configuration, they do not implement this
-trait, except the platform document (§4.6).
+Apps choose SyncKit's stores by id and configuration. The trait is public so an app can put its own
+reach to a store behind it (the platform document, §4.6; an app that adds its own login to SyncKit's
+stores, as Book Reader does while its adapter keeps the access token):
 
 ```rust
-trait Store {
-    fn id(&self) -> StoreId;                    // "webdav", "folder", "dropbox", "gdrive", "onedrive", "document"
+trait Store: Send + Sync {
+    fn id(&self) -> &'static str;               // "webdav", "folder", "dropbox", "gdrive", "onedrive", "document"
+    fn label(&self) -> &'static str;            // the store's name in messages
     fn caps(&self) -> Caps;
-    async fn list(&self, dir: &str) -> Result<Vec<Entry>, StoreError>;          // name, revision, size
-    async fn get(&self, path: &str) -> Result<(Bytes, Revision), StoreError>;
-    async fn put(&self, path: &str, data: Bytes, when: Precondition) -> Result<Revision, StoreError>;
-    async fn delete(&self, path: &str, when: Precondition) -> Result<(), StoreError>;
-    async fn quota(&self) -> Result<Option<Quota>, StoreError>;                 // used, total
+    fn list(&self, dir: &str) -> Result<Vec<Entry>, StoreError>;                // name, revision, size
+    fn get(&self, path: &str) -> Result<(Vec<u8>, Revision), StoreError>;
+    fn put(&self, path: &str, data: &[u8], when: Precondition) -> Result<Revision, StoreError>;
+    fn delete(&self, path: &str, when: Precondition) -> Result<(), StoreError>;
+    fn quota(&self) -> Result<Option<Quota>, StoreError>;                       // used, total
 }
 
 enum Precondition { None, IfMatch(Revision), IfAbsent }
 
 struct Caps {
-    conditional: Conditional,   // Atomic | CheckThenWrite | ContentOnly
+    conditional: Conditional,   // Atomic | CheckThenWrite | ContentOnly | None
     quota: bool,
     needs_network: bool,
 }
@@ -92,7 +99,9 @@ struct Caps {
 **Conditional writes.** `Atomic`: the store refuses a write whose condition fails (WebDAV `If-Match`,
 Dropbox `update` with `rev`, OneDrive `If-Match`). `CheckThenWrite`: SyncKit reads the revision right before
 the write (Google Drive). `ContentOnly`: a folder — SyncKit compares the content hash before the replace.
-`IfAbsent` is supported everywhere (create without overwriting).
+`IfAbsent` is supported everywhere that has conditions (create without overwriting). `None`: the store
+writes without conditions (the clouds, for now, §4.2); `IfMatch` and `IfAbsent` there are `Unsupported`, so
+only datasets that write per-device files (classes B, C, D) use it.
 
 ### 4.2 Stores
 
@@ -100,15 +109,15 @@ the write (Google Drive). `ContentOnly`: a folder — SyncKit compares the conte
 |---|---|---|---|---|
 | **WebDAV** (`webdav`) | OpenDAL `webdav` for list / get / delete / stat; **SyncKit's own `PUT`** for writes | ETag | `Atomic` via `If-Match` / `If-None-Match: *`; `412` → `Changed` | OpenDAL's webdav refuses conditional writes (`Unsupported`); the server enforces them. Apache gives a **weak** ETag for a file under a second old: a weak tag is never kept as the revision to write against — SyncKit stats the file again once it has settled (≥ 1.5 s), and a `412` against a tag it could not strengthen is checked by content before it counts as `Changed` |
 | **Folder** (`folder`) | OpenDAL `fs` with `atomic_write_dir` (temp file + rename) | `Hash` | `ContentOnly`; `IfAbsent` native | A UNC path (`\\nas\share\…`) is SMB done by Windows. A replace refused because another program has the file open (`PermissionDenied`, os error 5) is `Busy`, not a permission problem |
-| **Dropbox** | Book Reader's client (ureq), moved as is; OpenDAL `dropbox` later, optional (§10, step 5) | `rev` | `Atomic` (`update` mode) | the conditional upload comes with PswManager's clouds (§10, step 4) |
-| **Google Drive** | Book Reader's client (ureq), moved as is; OpenDAL `gdrive` later, optional | `version` | `CheckThenWrite` | duplicate names: the oldest file wins |
-| **OneDrive** | Book Reader's client (ureq), moved as is; OpenDAL `onedrive` later, optional | eTag | `Atomic` (`If-Match`) | a new refresh token on every refresh is kept; names with `"*:<>?|` get `_` |
+| **Dropbox** | Book Reader's client (ureq), moved as is; OpenDAL `dropbox` later, optional (§10, step 5) | `Hash` of the content | `None` now; `Atomic` (`update` mode with `rev`) with PswManager's clouds (§10, step 4) | the app's folder, flat |
+| **Google Drive** | Book Reader's client (ureq), moved as is; OpenDAL `gdrive` later, optional | `Hash` | `None` now; `CheckThenWrite` on `version` later | the hidden app-data folder, flat; duplicate names: the oldest file wins |
+| **OneDrive** | Book Reader's client (ureq), moved as is; OpenDAL `onedrive` later, optional | `Hash` | `None` now; `Atomic` (`If-Match`) later | the app's folder, flat; a new refresh token on every refresh is kept; names with `"*:<>?|` get `_` |
+| **Platform document** (`document`) | the app (§4.6) | `Hash` | `ContentOnly` | Android SAF; one file |
 
 **The clouds come from Book Reader first.** Its three clients already work on Windows and the phone; they
 move into SyncKit behind `Store` unchanged (ureq, rustls on ring) and SyncKit's OAuth replaces the app's.
 They write per-device files only, so they have no conditional writes yet; those come from PswManager's
 clients when its clouds move. Rebuilding the clouds on OpenDAL is a separate, optional step.
-| **Platform document** (`document`) | the app (§4.6) | `Hash` | `ContentOnly` | Android SAF; one file |
 
 SMB from Android is not supported (no SMB service in OpenDAL 0.59): the phone reaches the same NAS folder
 through WebDAV.
@@ -145,6 +154,13 @@ One error type for every store; each kind has one handling in the engine (§5.3)
 - The narrowest scope that still reaches the app's folder: Dropbox app folder, Drive `drive.file` or
   `drive.appdata` (the app's choice), OneDrive `Files.ReadWrite.AppFolder`.
 - The newest refresh token is always the one kept. An access token lives in memory only.
+- **Shape.** The app gives each cloud a `CloudSetup { client_id, client_secret, redirect, credential_key }`,
+  `redirect` one of `Loopback { port, path }` or `Scheme { uri, pending_key }`. A cloud (`trait Cloud: Store`)
+  has a `Login`: `connected`; `begin`, which gives the address to open; `finish`, which waits on the
+  loopback address; `finish_answer`, which takes the address a scheme sign-in came back to (its waiting
+  state is kept under `pending_key`, so the app may be ended while the browser is open); `disconnect`.
+- **The code trade** on Android keeps trying for up to 5 minutes while the network is out of reach (the
+  phone blocks the app's network while the browser is in front); a desktop fails at once.
 
 ### 4.5 WebDAV and folder: login and transport
 
@@ -177,12 +193,15 @@ SyncKit wraps it as a one-file store with `Hash` revisions.
 
 ### 5.1 Jobs and the outbox
 
-- Work is a **job**: *(dataset, key, store, action)*, action one of push, pull, upload blob, download blob,
-  remove blob, reconcile.
+- Work is a **job**: *(dataset, action, key, store, payload)*, action one of push, pull, upload, download,
+  remove, reconcile. `key` and `store` may be absent: a job without a store is the app's to spread over its
+  stores (Book Reader uploads a book to every store that lacks it in one job). `payload` is the app's JSON
+  (a position's place and percent); it is kept in the outbox and handed back to the app's `run`.
 - The **outbox** is persisted in `synckit.json` (written atomically, temp file + rename) on every change, so
   it survives a restart and a crash.
 - **Coalescing:** a new job for the same *(dataset, key, store, action)* replaces the waiting one (a newer
-  position replaces the older one waiting for the same store).
+  position replaces the older one waiting for the same store); its tries start over. A reconcile queues
+  only work that is not waiting yet, so a failing job keeps its wait.
 - **Per store:** a job exists per store; one store failing never holds another.
 
 ### 5.2 Triggers
@@ -192,9 +211,13 @@ SyncKit wraps it as a one-file store with `Hash` revisions.
 | `changed(dataset, key)` from the app | after the dataset's **settle time** (no further change for that long; default 2 s, PswManager 10 s), push jobs for every connected store |
 | the app comes to the front / starts | pull for every dataset (once per start: a silent startup pull), then due jobs |
 | the network comes back, or becomes unmetered | due jobs |
-| `sync_now()` from the app | every dataset, every store, back-off ignored once |
-| reconcile timer (per dataset, default 10 min) | compares local and remote state (class C / D) and queues what is missing |
-| poll timer (per store, default 5 min, can be off) | checks remote revisions; pulls only what changed. A safety net only: stores that can notify use that instead (later) |
+| `sync_now()` from the app | every dataset, every store, back-off and blocks ignored once |
+| `wake()` from the app (a window came to the front) | due jobs |
+| `request_reconcile(dataset)` from the app (a scan found new books) | that dataset's reconcile |
+| `run_now(pick)` from the app (the last window closing) | the jobs `pick` chooses, at once and in the caller's thread |
+| reconcile timer (per dataset, `reconcile_every`, off when unset) | compares local and remote state (class C / D) and queues what is missing |
+| the worker's minute | due jobs (a metered network turning unmetered is noticed here) |
+| poll timer (per store) | not built: no app needs it yet |
 
 Nothing starts while a pass is running for the same dataset; a trigger in that time marks the dataset for one
 more pass.
@@ -204,8 +227,17 @@ more pass.
 - A failed job waits 30 s, doubling up to 30 min; `RateLimited` at least 5 min or what the store asked;
   `Full` 30 min without counting; `Busy` short steps first (§4.3).
 - After **12** failed tries a job is dropped until the same work is queued again; the store's status keeps
-  the last failure.
-- `SignIn` and `Certificate` stop every job for that store until the person acts; the jobs stay.
+  the last failure. An `Unsupported` job is dropped at once.
+- `SignIn` and `Certificate` stop every job for that store until the person acts (the app calls `unblock`
+  when the store is connected again, or `sync_now`); the jobs stay. The stop takes effect within the round
+  (the store's next job is not tried) and is kept in `synckit.json`, so a restart does not spend the jobs'
+  tries again. A job without a store is the app's to keep away from a stopped store (`store_state`).
+- Once a store says it is `Full`, the round's other file jobs for it wait too, so a full store is asked once.
+  This holds for jobs that name the store; for a job spread over the stores, only the app knows which one
+  was full.
+- The worker's round and a round the app runs itself (`run_now`) never wait for each other: a job one of
+  them is running is left out of the other.
+- `NotConnected` is done, not failed: there is nothing to sync with.
 
 ### 5.4 Network policy
 
@@ -219,24 +251,26 @@ Per store, one state, which the app shows (a row in settings, a status line, a t
 
 | State | Meaning |
 |---|---|
-| `NotConnected` | no login |
+| `Unknown` | nothing ran for it yet, or its last job had nothing to do (no login) |
 | `Idle { last_ok }` | synced at that time |
-| `Syncing` | a pass is running |
-| `Waiting { reason }` | offline, metered network, the store is full — work is kept |
-| `SignIn` | the login is needed again |
-| `Certificate` | the certificate changed or is not trusted |
+| `Waiting { reason }` | offline, the store is full, it asks to slow down — work is kept |
+| `SignIn { message }` | the login is needed again |
+| `Certificate { message }` | the certificate changed or is not trusted |
 | `Error { message, since }` | the last failure, until a sync succeeds |
 
-Per dataset, the last pass's **result**: what came in and what went out (counts and, for class A, the
-merged entries the app reports). A pass that moved nothing raises no event. The app subscribes to a
-callback that gets *(store or dataset, new state)*; it never polls SyncKit in a loop.
+A change of state reaches the app's `Handler::event` as `Event::Store { id, state }`; `store_state(id)`
+reads it. After each round the app's `Handler::ran` gets the jobs that ran and how (Book Reader reports the
+books that arrived). The app never polls SyncKit in a loop. A `Syncing` state and per-dataset results for
+class A come with PswManager.
 
 ### 5.6 Device id and the state file
 
 - A **device id** is made once per installation (random, 128 bits, hex) and kept in `synckit.json`; the app
   may pass its own existing id instead (Book Reader keeps its device id).
 - `synckit.json` lives in the folder the app names (its data folder). Deleting it loses nothing of the
-  app's: the next pass starts from comparing local and remote state (§6).
+  app's: the next pass starts from comparing local and remote state (§6). It is written to a temporary
+  file, flushed to the disk and renamed over the old one, so a crash or a power cut leaves one or the other.
+  `queue` says when it could not be written, so an app can keep the work itself.
 - The file has a `version`; fields are added, never renamed or reshaped; older versions keep reading.
 
 ## 6. Data classes
@@ -280,8 +314,9 @@ For values by key where the newest is right (reading positions, per-key settings
   a value another device saved keeps that device's id and time.
 - **Merge:** read every `<dataset>-*.json`; per key, the record with the newest `time` wins; equal times —
   the greater device id. A broken file of another device is passed over (`Data`), the rest merges.
-- **Hooks:** `local_records()`, `apply(winners)`; the app decides what a newer remote value does (Book Reader
-  offers a jump; a startup pull applies silently).
+- **Functions:** `registers(store, layout, format)` merges every device's file; `write_own(store, layout,
+  device, format, records)` writes this device's. The app decides what a newer remote value does (Book
+  Reader offers a jump; a startup pull applies silently).
 - **Clock:** the device's own clock. A device far off can misorder records; that is accepted for one person
   (§11).
 
@@ -297,7 +332,10 @@ For membership (the books in a library, bookmarks, tags).
 - **Removal records are kept** (no garbage collection yet, §11).
 - **Safety:** a local scan that finds nothing (an unreachable folder looks the same) adds no removals; the
   app passes `scan_empty_is_suspicious` (true by default).
-- **Hooks:** `local_elements()`, `apply(added, removed)`.
+- **Functions:** `members(store, layout, format)` merges every device's file (removed elements stay in the
+  map, `present()` false); `own_members` reads this device's back; `record_member` replaces one element in
+  it. A broken own file is `Data` and is never written over; an app that would rather start it over handles
+  that itself. The comparison with local elements, and the scan's safety, are the app's reconcile (§7.3).
 
 ### 6.4 Class D — blobs addressed by content
 
@@ -309,16 +347,22 @@ For big files that do not change (book files, attachments).
   file lands; a failed check tries the next store.
 - **Order:** the app's `priority(key)` (books being read first, then newest); `Full` stores keep the blob
   waiting (§5.3); `wifi_only` by default.
-- **Large first downloads:** above a limit the app sets (Book Reader: 10 files or 100 MB) SyncKit reports
-  the count and size and waits for the app's go-ahead.
-- **Hooks:** `local_path(key)`, `land(key, bytes) -> path` (the app names the file), `priority(key)`.
+- **Large first downloads:** above a limit the app sets (Book Reader: 10 files or 100 MB) the app's
+  reconcile queues no downloads and asks the person first; SyncKit has no part in it.
+- **Functions:** `download_blob(store, name, verify)` checks the bytes before they are handed over (`Data`
+  when `verify` refuses, so the caller tries the next store). The upload order, landing and naming are the
+  app's, in its `run`. A per-device file the app reads whole (Book Reader's lists of catalogs) is found with
+  `Layout::files`.
 
 ### 6.5 Compatibility with layouts already in stores
 
-An app's existing files keep working: a dataset's file names can be overridden by the app
-(`positions-<device>.json`, `books-<device>.json` and `book-<fingerprint>-<name>` in Book Reader already
-match classes B, C and D). Legacy files (Book Reader's shared `sync-state.json`) are read through an app
-hook, never written. SyncKit never renames or reshapes a file an app has already released.
+An app's existing files keep working. A dataset's **layout** (`Layout { prefix, suffix, legacy }`,
+`<prefix><device id><suffix>` per device; SyncKit's own is `<dataset>-<device id>.json`) and **format**
+(`trait Format<R> { parse, render }`; SyncKit's own is `Json`, `{ "version": 1, "records": [ … ] }`) come
+from the app. Book Reader's `positions-<device>.json` and `books-<device>.json` keep their released shapes
+through Book Reader's formats over registers and members; `book-<fingerprint>-<name>` matches class D. A
+legacy file (Book Reader's shared `sync-state.json`, `sync-books.json`) is the layout's `legacy`: read after
+every device's file, never written. SyncKit never renames or reshapes a file an app has already released.
 
 ## 7. App integration
 
@@ -341,27 +385,37 @@ trait Platform: Send + Sync {
 }
 ```
 
-- Credential keys are namespaced by the app: `<app>:synckit:<store>:<account>`, so two apps under one
-  Windows user never meet. Apps that already keep tokens under their own names map them (§10).
-- Android background work (WorkManager) is the app's: it calls SyncKit's `run_due()` from its worker.
+- Credential keys are the app's: each store is given its key (`CloudSetup.credential_key`), and SyncKit
+  enforces nothing. A new app namespaces them, `<app>:synckit:<store>:<account>`, so two apps under one
+  Windows user never meet; apps that already keep tokens under their own names keep those (§10).
+- Android background work (WorkManager) is the app's: it calls the engine's `run_now` from its worker.
 
 ### 7.3 API (shape)
 
 ```rust
-let kit = SyncKit::start(config, schema, platform)?;   // spawns the worker
-kit.changed("positions", Some(key));                   // queue; returns at once
-kit.sync_now();
-kit.connect_cloud(StoreId::Dropbox)?;                  // opens the browser, waits for the redirect in the worker
-kit.connect_webdav(address, user, password, pin)?;
-kit.disconnect(store);                                 // forgets the login; data stays everywhere
-kit.status();                                          // snapshot: per store and per dataset
-kit.on_event(|event| …);
-kit.stop(Duration::from_secs(3));                      // push what is owed, at most that long
+let engine = Engine::start(data_dir, Some(device_id), datasets, handler)?;  // spawns the worker
+engine.changed("positions", Some(key), payload);       // a push for every store `stores` names; returns at once
+engine.queue(jobs);                                    // the app's own jobs
+engine.sync_now();
+engine.unblock("webdav");                              // a store connected again
+engine.store_state("webdav");
+engine.run_now(|job| job.action == Action::Push);      // the last window closing: push what is owed now
+engine.stop();
+
+let cloud = Dropbox::new(platform, setup);             // a store; WebDav::new(&config)?, Folder::new(path)?
+let login = cloud.login().begin()?;                    // open login.url in the browser
+cloud.login().finish(login)?;                          // waits on the loopback address, keeps the login
 ```
+
+`Dataset { name, settle, wifi_only, reconcile_every }` declares a dataset. The app's `Handler` does the
+work: `run(job)`, `stores(dataset)`, `reconcile(dataset) -> jobs`, `start()` (the startup pull),
+`files_allowed()`, `ran(results)`, `event(event)`. Connecting a store is the app's: it builds the store
+and keeps it, and SyncKit's engine names stores by id only.
 
 ### 7.4 Turning it off
 
-- **Compiled out:** the app builds without its `sync` feature; nothing of SyncKit is linked.
+- **Compiled out:** the app builds without its `sync` feature; none of SyncKit's stores (or their network
+  code) are linked. The engine and the classes may stay, when the app's own transport runs on them.
 - **Turned off at runtime** (the app's module switch): `stop()`, then no worker. The app's data is
   untouched; `synckit.json` stays; turning it on again continues from there.
 - **A store disconnected:** its login is deleted; its files in the store stay; its jobs are dropped.
@@ -374,10 +428,14 @@ kit.stop(Duration::from_secs(3));                      // push what is owed, at 
   names, logins and tokens. It never parses an app's file except class B/C records it writes itself.
 - **Secrets:** passwords and tokens are held in `zeroize`-on-drop types, kept only through the platform's
   credential store, never in `synckit.json`, logs or error messages. An access token lives in memory.
-- **What leaves the device:** only requests to the configured stores. No telemetry, no other host; a
-  redirect to another host is not followed with credentials.
-- **Inputs from a store are untrusted:** sizes are bounded before reading (records 16 MiB, a listing 100,000
-  entries); a broken record is `Data`; a blob is verified before it lands.
+- **What leaves the device:** only requests to the configured stores. No telemetry, no other host. A request
+  that carries a login follows a redirect only to the same origin (scheme, host, port), checked before it is
+  sent again, so a login never goes to another host or over plain http; a listing's next page (OneDrive) is
+  taken only from the API's own host. A WebDAV address carrying a user name or password is refused: the
+  login has its own fields and never shows up in a message.
+- **Inputs from a store are untrusted:** sizes are bounded (a records file 16 MiB, passed over unread when
+  its listing says it is bigger; an API answer 16 MiB, a file 300 MiB, both cut off while reading; a listing
+  100,000 entries, paging stops there); a broken record is `Data`; a blob is verified before it lands.
 - **Loopback sign-in:** §4.4 limits. **Plain http:** §4.5 rules.
 - Every release answers in its PR: what new code can read, where cleartext lives and when it is wiped, what
   leaves the device.
@@ -406,7 +464,7 @@ every store an app syncs with, the clouds included; how an app gets there depend
 |---|---|---|
 | 0 | Spike: OpenDAL, the NAS's WebDAV, a UNC folder, builds, size | done (29.11.2026) |
 | 1 | This specification | done (29.11.2026) |
-| 2 | **Book Reader, all at once:** WebDAV and a folder through SyncKit; its engine and classes B, C, D become SyncKit's; **its three clouds move over as they are** (§4.2). KOSync stays the app's, as its own transport (§4.6) | WebDAV in Book Reader |
+| 2 | **Book Reader, all at once:** WebDAV and a folder through SyncKit; its engine and classes B, C, D become SyncKit's; **its three clouds move over as they are** (§4.2). KOSync's client stays the app's; to the engine it is one more store id, so there is one engine | done on branches (6.12.2026), merged with SyncKit's first tag |
 | 3 | **PswManager, in parts:** WebDAV and a folder through SyncKit, class A with its KeePass merge as the hook. A database synced with a cloud keeps the app's own code for now | WebDAV in PswManager, after Book Reader |
 | 4 | **PswManager's clouds** move onto SyncKit's clients: the differences between the two apps' cloud code are listed and settled first (errors, retries, Drive duplicates, name escaping), and the conditional uploads class A needs are added | when PswManager's cloud code has to change |
 | 5 | Clouds rebuilt on OpenDAL — optional, only for a reason (a fix OpenDAL already has, less code); its conditional writes confirmed per cloud first | when there is a reason |
