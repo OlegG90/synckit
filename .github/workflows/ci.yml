@@ -49,7 +49,9 @@ jobs:
           & "C:/Program Files/LLVM/bin/clang.exe" --version
       - name: Clippy
         if: matrix.clippy
-        run: cargo clippy --all-targets -- -D warnings
+        run: |
+          cargo clippy --all-targets -- -D warnings
+          cargo clippy --all-targets --no-default-features -- -D warnings
       - name: Test, every store
         run: cargo test
       - name: Test, the engine and the classes alone

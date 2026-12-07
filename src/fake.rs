@@ -4,7 +4,7 @@
 use crate::error::{Kind, StoreError};
 use crate::store::{Caps, Conditional, Entry, Precondition, Quota, Revision, Store};
 use std::collections::BTreeMap;
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 
 /// What a fault waits for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -19,65 +19,41 @@ pub enum Op {
 /// a WebDAV server does. A fault given with `fail` answers the next call of
 /// its kind instead of the store; the rest go on as usual.
 #[derive(Default)]
-pub struct FakeStore {
-    files: Mutex<BTreeMap<String, (Vec<u8>, u64)>>,
-    faults: Mutex<Vec<(Op, StoreError)>>,
+pub struct FakeStore(Mutex<State>);
+
+#[derive(Default)]
+struct State {
+    /// Each file's bytes and revision.
+    files: BTreeMap<String, (Vec<u8>, u64)>,
+    faults: Vec<(Op, StoreError)>,
     /// Files the next listing names, as if another device deleted them
     /// right after it.
-    vanish: Mutex<Vec<String>>,
+    vanish: Vec<String>,
     /// Every write and delete that reached the files.
-    writes: Mutex<Vec<String>>,
-    next: Mutex<u64>,
+    writes: Vec<String>,
+    /// The last revision given.
+    revision: u64,
 }
 
-impl FakeStore {
-    pub fn new() -> FakeStore {
-        FakeStore::default()
+impl State {
+    /// Stores bytes at a new revision.
+    fn insert(&mut self, path: &str, bytes: &[u8]) -> u64 {
+        self.revision += 1;
+        self.files.insert(path.to_string(), (bytes.to_vec(), self.revision));
+        self.revision
     }
 
-    /// The next call of `op` fails with `kind`.
-    pub fn fail(&self, op: Op, kind: Kind) {
-        self.faults.lock().unwrap().push((op, StoreError::new(kind, format!("{op:?} failed: {kind:?}"))));
-    }
-
-    /// The next listing still names `path`, but the file is gone after it.
-    pub fn vanish_after_listing(&self, path: &str) {
-        self.vanish.lock().unwrap().push(path.to_string());
-    }
-
-    /// Puts bytes in as another device would, with no condition and no fault.
-    pub fn plant(&self, path: &str, bytes: &[u8]) {
-        let revision = self.bump();
-        self.files.lock().unwrap().insert(path.to_string(), (bytes.to_vec(), revision));
-    }
-
-    /// The bytes of a file, if it is there.
-    pub fn bytes(&self, path: &str) -> Option<Vec<u8>> {
-        self.files.lock().unwrap().get(path).map(|(bytes, _)| bytes.clone())
-    }
-
-    /// The paths written or deleted so far, in order.
-    pub fn writes(&self) -> Vec<String> {
-        self.writes.lock().unwrap().clone()
-    }
-
-    fn bump(&self) -> u64 {
-        let mut next = self.next.lock().unwrap();
-        *next += 1;
-        *next
-    }
-
-    fn fault(&self, op: Op) -> Result<(), StoreError> {
-        let mut faults = self.faults.lock().unwrap();
-        match faults.iter().position(|(o, _)| *o == op) {
-            Some(i) => Err(faults.remove(i).1),
+    /// Answers a call of `op` with the first fault waiting for it.
+    fn fault(&mut self, op: Op) -> Result<(), StoreError> {
+        match self.faults.iter().position(|(o, _)| *o == op) {
+            Some(i) => Err(self.faults.remove(i).1),
             None => Ok(()),
         }
     }
 
     /// Checks `when` against the file as it is now.
     fn check(&self, path: &str, when: &Precondition) -> Result<(), StoreError> {
-        let have = self.files.lock().unwrap().get(path).map(|(_, revision)| tag(*revision));
+        let have = self.files.get(path).map(|(_, revision)| tag(*revision));
         let holds = match when {
             Precondition::None => true,
             Precondition::IfAbsent => have.is_none(),
@@ -88,6 +64,43 @@ impl FakeStore {
         } else {
             Err(StoreError::new(Kind::Changed, format!("{path} changed in the fake store")))
         }
+    }
+}
+
+impl FakeStore {
+    /// An empty store with no faults waiting.
+    pub fn new() -> FakeStore {
+        FakeStore::default()
+    }
+
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.0.lock().unwrap()
+    }
+
+    /// The next call of `op` fails with `kind`.
+    pub fn fail(&self, op: Op, kind: Kind) {
+        self.state().faults.push((op, StoreError::new(kind, format!("{op:?} failed: {kind:?}"))));
+    }
+
+    /// The next listing, of any folder, still names `path`, but the file is
+    /// gone after it.
+    pub fn vanish_after_listing(&self, path: &str) {
+        self.state().vanish.push(path.to_string());
+    }
+
+    /// Puts bytes in as another device would, with no condition and no fault.
+    pub fn plant(&self, path: &str, bytes: &[u8]) {
+        self.state().insert(path, bytes);
+    }
+
+    /// The bytes of a file, if it is there.
+    pub fn bytes(&self, path: &str) -> Option<Vec<u8>> {
+        self.state().files.get(path).map(|(bytes, _)| bytes.clone())
+    }
+
+    /// The paths written or deleted so far, in order.
+    pub fn writes(&self) -> Vec<String> {
+        self.state().writes.clone()
     }
 }
 
@@ -110,47 +123,47 @@ impl Store for FakeStore {
     }
 
     fn list(&self, dir: &str) -> Result<Vec<Entry>, StoreError> {
-        self.fault(Op::List)?;
+        let mut state = self.state();
+        state.fault(Op::List)?;
         let prefix = if dir.is_empty() { String::new() } else { format!("{}/", dir.trim_end_matches('/')) };
-        let entries = self
+        let entries = state
             .files
-            .lock()
-            .unwrap()
             .iter()
             .filter_map(|(path, (bytes, revision))| {
                 let name = path.strip_prefix(&prefix)?;
                 (!name.contains('/')).then(|| Entry { name: name.to_string(), revision: Some(tag(*revision)), size: bytes.len() as u64 })
             })
             .collect();
-        let mut files = self.files.lock().unwrap();
-        for path in self.vanish.lock().unwrap().drain(..) {
-            files.remove(&path);
+        for path in std::mem::take(&mut state.vanish) {
+            state.files.remove(&path);
         }
         Ok(entries)
     }
 
     fn get(&self, path: &str) -> Result<(Vec<u8>, Revision), StoreError> {
-        self.fault(Op::Get)?;
-        match self.files.lock().unwrap().get(path) {
+        let mut state = self.state();
+        state.fault(Op::Get)?;
+        match state.files.get(path) {
             Some((bytes, revision)) => Ok((bytes.clone(), tag(*revision))),
             None => Err(StoreError::not_found(format!("{path} is not in the fake store"))),
         }
     }
 
     fn put(&self, path: &str, data: &[u8], when: Precondition) -> Result<Revision, StoreError> {
-        self.fault(Op::Put)?;
-        self.check(path, &when)?;
-        let revision = self.bump();
-        self.files.lock().unwrap().insert(path.to_string(), (data.to_vec(), revision));
-        self.writes.lock().unwrap().push(path.to_string());
+        let mut state = self.state();
+        state.fault(Op::Put)?;
+        state.check(path, &when)?;
+        let revision = state.insert(path, data);
+        state.writes.push(path.to_string());
         Ok(tag(revision))
     }
 
     fn delete(&self, path: &str, when: Precondition) -> Result<(), StoreError> {
-        self.fault(Op::Delete)?;
-        self.check(path, &when)?;
-        self.files.lock().unwrap().remove(path);
-        self.writes.lock().unwrap().push(path.to_string());
+        let mut state = self.state();
+        state.fault(Op::Delete)?;
+        state.check(path, &when)?;
+        state.files.remove(path);
+        state.writes.push(path.to_string());
         Ok(())
     }
 

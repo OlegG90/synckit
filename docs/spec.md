@@ -462,7 +462,9 @@ right after a listing), and the classes' matrix runs against it (`classes::matri
 offline-and-back case. The property tests draw records from fixed seeds, so a failure names the seed that
 shows it. CI is `.github/workflows/ci.yml`, on every pull request against `main` and every push to it;
 `cargo clippy` fails on a warning. Not built yet: the compatibility fixtures (they come with each app's
-move to SyncKit), and the matrix's class A cases (with class A).
+move to SyncKit), and the matrix's cases that only class A meets (with class A): another device's write
+between decision and upload, and a weak tag right after a write (classes B and C write their own files
+without a condition, so neither reaches them).
 
 ## 10. Adoption
 
