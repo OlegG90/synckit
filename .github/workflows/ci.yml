@@ -1,6 +1,7 @@
 # Builds and tests the library on every pull request against main and on every
 # push to main (a merged pull request), as spec §9 asks: Windows x64 and ARM64
-# build and test, an Android arm64 build, clippy and cargo audit.
+# build and test, an Android arm64 build, clippy and cargo audit; and the apps in
+# docs/consumers.md built and tested against this commit.
 name: CI
 
 on:
@@ -84,3 +85,50 @@ jobs:
         with:
           tool: cargo-audit
       - run: cargo audit
+
+  # Each app in docs/consumers.md, at its main, built and tested with its SyncKit
+  # dependency patched to this checkout: a change that breaks an app fails here,
+  # not in the app's PR that moves to the next tag. A debug build needs no
+  # frontend: Tauri reads `frontendDist` only with `custom-protocol` (release).
+  apps:
+    name: App (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Book Reader
+            repository: OlegG90/book-reader
+            crate: src-tauri
+            features: sync
+          # PswManager joins at adoption step 3, once it depends on SyncKit:
+          # - name: PswManager
+          #   repository: OlegG90/pswmanager
+          #   crate: <the crate that depends on synckit>
+          #   features: <its sync feature, if any>
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: synckit
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ matrix.repository }}
+          ref: main
+          path: app
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: app/${{ matrix.crate }}
+      # Cargo's --config takes the patch without editing the app's Cargo.toml;
+      # TOML wants forward slashes in the path.
+      - name: Point the app at this SyncKit
+        shell: pwsh
+        run: |
+          $synckit = "$env:GITHUB_WORKSPACE/synckit" -replace '\\', '/'
+          "CARGO_PATCH=patch.`"https://github.com/OlegG90/synckit`".synckit.path=`"$synckit`"" >> $env:GITHUB_ENV
+      - name: Build
+        working-directory: app/${{ matrix.crate }}
+        run: cargo test --no-run --features "${{ matrix.features }}" --config $env:CARGO_PATCH
+      - name: Test
+        working-directory: app/${{ matrix.crate }}
+        run: cargo test --features "${{ matrix.features }}" --config $env:CARGO_PATCH

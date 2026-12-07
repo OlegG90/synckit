@@ -4,6 +4,9 @@ Every change to SyncKit is weighed against each app below, not only the app that
 list current: an app that moves to a new tag, takes a new feature or starts using another part of the API
 updates its row in the same PR that does it here, or in a follow-up PR right after.
 
+CI builds and tests each app that depends on SyncKit at its `main` against every PR (the *App* jobs in
+`.github/workflows/ci.yml`). An app joins that matrix in the PR that adds it here.
+
 | App | Repository | Tag | Features | Adoption step (spec §10) |
 |---|---|---|---|---|
 | Book Reader | [OlegG90/book-reader](https://github.com/OlegG90/book-reader) | v0.2.1 | `webdav`, `folder`, `dropbox`, `gdrive`, `onedrive` (behind the app's own `sync` feature) | 2 — done |
@@ -30,3 +33,5 @@ updates its row in the same PR that does it here, or in a follow-up PR right aft
   hook. A database synced with a cloud keeps the app's code until step 4.
 - **What SyncKit must not assume:** that every change fans out to every store (one store per database),
   or that the app can always read its data (a locked database answers `Defer`).
+- **CI:** not built yet, since it does not depend on SyncKit; the *App* matrix in `ci.yml` holds its row
+  commented out, to fill in with step 3.
