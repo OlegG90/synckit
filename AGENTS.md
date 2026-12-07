@@ -58,7 +58,7 @@ Most changes start in one app's work. They are designed here, for every app in
 - **Prefer additive changes.** A breaking change to the API, a layout or a credential key comes with a
   new minor version (0.x) and the migration in every app listed, named in the PR.
 - **CI builds every app against the PR:** the *App* jobs in `.github/workflows/ci.yml` check out each
-  app's `main`, patch its `synckit` dependency to the PR's commit and run its tests. A red one means
+  app's `main`, patch its `synckit` dependency to the PR (merged into `main`) and run its tests. A red one means
   the change breaks that app: make it additive, or, for a break that is meant, say so in the *Apps*
   section with the app's migration; the job stays red until the app has moved.
 - **The PR has an *Apps* section:** for each app in `docs/consumers.md`, what changes for it (nothing, a

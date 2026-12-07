@@ -1,7 +1,7 @@
 # Builds and tests the library on every pull request against main and on every
 # push to main (a merged pull request), as spec §9 asks: Windows x64 and ARM64
-# build and test, an Android arm64 build, clippy and cargo audit; and the apps in
-# docs/consumers.md built and tested against this commit.
+# build and test, an Android arm64 build, clippy and cargo audit. Beyond the
+# spec, the apps in docs/consumers.md are built and tested against this commit.
 name: CI
 
 on:
@@ -106,6 +106,9 @@ jobs:
           #   crate: <the crate that depends on synckit>
           #   features: <its sync feature, if any>
     runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
     steps:
       - uses: actions/checkout@v7
         with:
@@ -120,12 +123,17 @@ jobs:
         with:
           workspaces: app/${{ matrix.crate }}
       # Cargo's --config takes the patch without editing the app's Cargo.toml;
-      # TOML wants forward slashes in the path.
+      # TOML wants forward slashes in the path. A patch whose URL differs from
+      # the app's dependency is ignored, and the app would build against its
+      # tag, so check that the app now takes SyncKit from this checkout.
       - name: Point the app at this SyncKit
-        shell: pwsh
+        working-directory: app/${{ matrix.crate }}
         run: |
           $synckit = "$env:GITHUB_WORKSPACE/synckit" -replace '\\', '/'
-          "CARGO_PATCH=patch.`"https://github.com/OlegG90/synckit`".synckit.path=`"$synckit`"" >> $env:GITHUB_ENV
+          $patch = "patch.`"https://github.com/OlegG90/synckit`".synckit.path=`"$synckit`""
+          $source = cargo tree -i synckit --depth 0 --features "${{ matrix.features }}" --config $patch
+          if ($source -match 'github\.com') { throw "The patch is not used: $source" }
+          "CARGO_PATCH=$patch" >> $env:GITHUB_ENV
       - name: Build
         working-directory: app/${{ matrix.crate }}
         run: cargo test --no-run --features "${{ matrix.features }}" --config $env:CARGO_PATCH
