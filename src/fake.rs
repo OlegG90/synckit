@@ -33,6 +33,11 @@ struct State {
     writes: Vec<String>,
     /// The last revision given.
     revision: u64,
+    /// A write answers with a weak tag, as Apache does for a file under a
+    /// second old.
+    weak_tags: bool,
+    /// The store writes without conditions, as the clouds do for now.
+    unconditional: bool,
 }
 
 impl State {
@@ -56,7 +61,10 @@ impl State {
         let have = self.files.get(path).map(|(_, revision)| tag(*revision));
         let holds = match when {
             Precondition::None => true,
+            _ if self.unconditional => return Err(StoreError::unsupported("The fake store writes without conditions.")),
             Precondition::IfAbsent => have.is_none(),
+            // A weak tag is written against once it is strong, as the WebDAV store does.
+            Precondition::IfMatch(Revision::Weak(tag)) => have == Some(Revision::Strong(tag.clone())),
             Precondition::IfMatch(revision) => have.as_ref() == Some(revision),
         };
         if holds {
@@ -86,6 +94,17 @@ impl FakeStore {
     /// gone after it.
     pub fn vanish_after_listing(&self, path: &str) {
         self.state().vanish.push(path.to_string());
+    }
+
+    /// Every write from now answers with a weak tag.
+    pub fn weak_tags_after_writes(&self) {
+        self.state().weak_tags = true;
+    }
+
+    /// The store writes without conditions from now: `IfMatch` and `IfAbsent`
+    /// are `Unsupported`.
+    pub fn without_conditions(&self) {
+        self.state().unconditional = true;
     }
 
     /// Puts bytes in as another device would, with no condition and no fault.
@@ -119,7 +138,8 @@ impl Store for FakeStore {
     }
 
     fn caps(&self) -> Caps {
-        Caps { conditional: Conditional::Atomic, quota: false, needs_network: false }
+        let conditional = if self.state().unconditional { Conditional::None } else { Conditional::Atomic };
+        Caps { conditional, quota: false, needs_network: false }
     }
 
     fn list(&self, dir: &str) -> Result<Vec<Entry>, StoreError> {
@@ -155,7 +175,10 @@ impl Store for FakeStore {
         state.check(path, &when)?;
         let revision = state.insert(path, data);
         state.writes.push(path.to_string());
-        Ok(tag(revision))
+        match tag(revision) {
+            Revision::Strong(tag) if state.weak_tags => Ok(Revision::Weak(tag)),
+            revision => Ok(revision),
+        }
     }
 
     fn delete(&self, path: &str, when: Precondition) -> Result<(), StoreError> {

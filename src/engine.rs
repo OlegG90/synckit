@@ -7,6 +7,8 @@
 //! not a file store (Book Reader's KOSync) takes part like any other.
 
 use crate::error::{Kind, StoreError};
+use crate::file::{self, FileHooks, FileState, Link, Synced};
+use crate::store::Store;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -198,6 +200,19 @@ struct StateFile {
     /// certificate), so a restart doesn't spend their jobs' tries again.
     #[serde(default, skip_serializing_if = "HashMap::is_empty", deserialize_with = "lenient_blocked")]
     blocked: HashMap<String, StoreState>,
+    /// What class A remembers of each dataset's file, by dataset and store
+    /// (spec §6.1).
+    #[serde(default, skip_serializing_if = "HashMap::is_empty", deserialize_with = "lenient_files")]
+    files: HashMap<String, HashMap<String, FileState>>,
+}
+
+/// Reads class A's files, passing over an entry this version does not know.
+fn lenient_files<'de, D: serde::Deserializer<'de>>(d: D) -> Result<HashMap<String, HashMap<String, FileState>>, D::Error> {
+    let datasets: HashMap<String, HashMap<String, Value>> = HashMap::deserialize(d)?;
+    Ok(datasets
+        .into_iter()
+        .map(|(dataset, stores)| (dataset, stores.into_iter().filter_map(|(store, e)| Some((store, serde_json::from_value(e).ok()?))).collect()))
+        .collect())
 }
 
 /// Reads the blocked stores, passing over a state this version does not know.
@@ -483,6 +498,56 @@ impl Engine {
     /// A store's state.
     pub fn store_state(&self, store: &str) -> StoreState {
         self.0.stores.lock().unwrap().get(store).cloned().unwrap_or(StoreState::Unknown)
+    }
+
+    /// Runs one pass for a class A dataset's file at `path` in `store` (spec
+    /// §6.1): nothing, an upload, a download or the app's merge, decided from
+    /// what SyncKit remembers of the file there, which it keeps in
+    /// `synckit.json` whatever the pass returns. For the app's `run(job)`.
+    pub fn sync_file(&self, dataset: &str, store: &dyn Store, path: &str, hooks: &dyn FileHooks) -> Result<Synced, StoreError> {
+        self.with_file(dataset, store.id(), |state| file::sync_file(store, path, state, hooks))
+    }
+
+    /// Links a class A dataset's file at `path` in `store` with the local one
+    /// the way the person chose, after `sync_file` answered `Differs` or
+    /// `Missing`.
+    pub fn link_file(&self, dataset: &str, store: &dyn Store, path: &str, hooks: &dyn FileHooks, how: Link) -> Result<Synced, StoreError> {
+        self.with_file(dataset, store.id(), |state| file::link_file(store, path, state, hooks, how))
+    }
+
+    /// Forgets what SyncKit remembers of a class A dataset's file in a store
+    /// (a store disconnected, a file unlinked): the next pass links it anew.
+    pub fn forget_file(&self, dataset: &str, store: &str) {
+        self.keep_file(dataset, store, FileState::default());
+    }
+
+    /// Runs `pass` on what class A remembers of a dataset's file and a store,
+    /// and keeps the state it leaves.
+    fn with_file<T>(&self, dataset: &str, store: &str, pass: impl FnOnce(&mut FileState) -> T) -> T {
+        let mut file = self.0.state.lock().unwrap().files.get(dataset).and_then(|stores| stores.get(store)).cloned().unwrap_or_default();
+        let done = pass(&mut file);
+        self.keep_file(dataset, store, file);
+        done
+    }
+
+    /// Keeps what class A remembers of a dataset's file and a store, saving
+    /// `synckit.json` when it changed; an empty state forgets it. A failed
+    /// save is logged: the next start then decides as if the last sync had
+    /// not happened, which a merge puts right.
+    fn keep_file(&self, dataset: &str, store: &str, file: FileState) {
+        let mut state = self.0.state.lock().unwrap();
+        let kept = state.files.get(dataset).and_then(|stores| stores.get(store));
+        if kept.cloned().unwrap_or_default() == file {
+            return;
+        }
+        let stores = state.files.entry(dataset.to_string()).or_default();
+        if file == FileState::default() {
+            stores.remove(store);
+        } else {
+            stores.insert(store.to_string(), file);
+        }
+        state.files.retain(|_, stores| !stores.is_empty());
+        self.save_logged(&state);
     }
 
     /// Looks at the outbox now (the app came to the front, the network came back).
@@ -810,6 +875,58 @@ mod tests {
         let again = Engine::open(dir.path(), None, datasets(), script).unwrap();
         assert_eq!(again.device_id(), id);
         assert_eq!(again.outbox().len(), 2, "one push per store");
+    }
+
+    /// A local file of class A in memory, its mark the bytes themselves.
+    struct LocalFile(Mutex<Vec<u8>>);
+
+    impl FileHooks for LocalFile {
+        fn read_local(&self) -> Result<crate::file::Local, String> {
+            let bytes = self.0.lock().unwrap().clone();
+            Ok(crate::file::Local { mark: String::from_utf8(bytes.clone()).unwrap(), bytes })
+        }
+        fn local_changed_since(&self, mark: &str) -> bool {
+            *self.0.lock().unwrap() != mark.as_bytes()
+        }
+        fn verify(&self, _: &[u8]) -> Result<(), String> {
+            Ok(())
+        }
+        fn merge(&self, _: &[u8], _: &[u8]) -> crate::file::Merge {
+            crate::file::Merge::Defer
+        }
+        fn replace_local(&self, bytes: &[u8], mark: &str) -> Result<Option<String>, String> {
+            if self.local_changed_since(mark) {
+                return Ok(None);
+            }
+            *self.0.lock().unwrap() = bytes.to_vec();
+            Ok(Some(String::from_utf8(bytes.to_vec()).unwrap()))
+        }
+    }
+
+    #[test]
+    fn what_class_a_remembers_survives_a_restart_and_can_be_forgotten() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = Script::new(|_| Ok(()));
+        let (store, local) = (FakeStore::new(), LocalFile(Mutex::new(b"a".to_vec())));
+        let first = Engine::open(dir.path(), Some("pc"), datasets(), script.clone()).unwrap();
+        assert_eq!(first.sync_file("notes", &store, "notes.dat", &local), Ok(Synced::Uploaded));
+        let saved = || -> Value { serde_json::from_slice(&std::fs::read(dir.path().join(STATE_FILE)).unwrap()).unwrap() };
+        assert!(saved()["files"]["notes"]["fake"]["hash"].is_string());
+        store.plant("notes.dat", b"b");
+        let again = Engine::open(dir.path(), None, datasets(), script.clone()).unwrap();
+        assert_eq!(again.sync_file("notes", &store, "notes.dat", &local), Ok(Synced::Downloaded), "the last sync is remembered");
+        again.forget_file("notes", "fake");
+        assert_eq!(saved().get("files"), None, "nothing left of it");
+        store.plant("notes.dat", b"c");
+        assert_eq!(again.sync_file("notes", &store, "notes.dat", &local), Ok(Synced::Differs), "linked anew");
+        // A file this version cannot read is passed over; the rest of the state stays.
+        let mut changed = saved();
+        changed["files"] = serde_json::json!({ "notes": { "fake": { "hash": { "later": 1 } } } });
+        changed["outbox"] = serde_json::json!([{ "job": { "dataset": "positions", "action": "push" }, "attempts": 0, "notBefore": 0 }]);
+        std::fs::write(dir.path().join(STATE_FILE), serde_json::to_vec(&changed).unwrap()).unwrap();
+        let third = Engine::open(dir.path(), None, datasets(), script).unwrap();
+        assert_eq!(third.sync_file("notes", &store, "notes.dat", &local), Ok(Synced::Differs));
+        assert_eq!(third.outbox().len(), 1);
     }
 
     #[test]
