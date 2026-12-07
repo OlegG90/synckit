@@ -262,7 +262,7 @@ fn read_pending(kept: &str, now: u64) -> Result<(String, String), StoreError> {
 
 /// A random alphanumeric string, for PKCE verifiers and sign-in states.
 pub(crate) fn random_string(len: usize) -> String {
-    use rand::{distr::Alphanumeric, Rng};
+    use rand::{distr::Alphanumeric, RngExt};
     rand::rng().sample_iter(&Alphanumeric).take(len).map(char::from).collect()
 }
 
