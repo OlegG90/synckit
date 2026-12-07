@@ -2,12 +2,9 @@
 //! underneath. Paths are relative to the store's root, with `/` between parts.
 
 use crate::error::StoreError;
-use serde::{Deserialize, Serialize};
 
-/// What a store says identifies a version of a file. Class A keeps it in
-/// `synckit.json` as `{ "strong": "…" }`, `{ "weak": "…" }` or `{ "hash": "…" }`.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+/// What a store says identifies a version of a file.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Revision {
     /// A tag the store compares strongly: an ETag, Dropbox's `rev`, Drive's `version`.
     Strong(String),

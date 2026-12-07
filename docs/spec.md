@@ -284,27 +284,32 @@ picked on a NAS).
 For data that is one file with a format-defined merge (KDBX).
 
 - **Layout:** `<file name>` the person chose, anywhere under the root (an existing file can be linked).
-- **SyncKit remembers:** the remote revision of the last sync (a strong tag or a hash) and whether the local
-  file changed since.
+- **SyncKit remembers:** the remote file's content hash at the last sync and the app's mark of the local file
+  then (so whether it changed since). A pass reads the remote file whole (the store interface has no stat),
+  so it tells versions apart by content: a weak tag can name two. Uploads are `IfMatch` the revision the
+  pass just read.
 - **Decision**, at every pass:
 
   | Remote since the last sync | Local since the last sync | Action |
   |---|---|---|
   | unchanged | unchanged | nothing |
-  | unchanged | changed | upload, `IfMatch(last revision)` |
+  | unchanged | changed | upload, `IfMatch(the revision read)` |
   | changed | unchanged | download; the app's `verify` must accept it before it replaces the local file |
   | changed | changed | download, the app's `merge(local, remote)` → result saved locally by the app, then uploaded `IfMatch(the downloaded revision)` |
 
-  `Changed` on the upload starts again from the decision. A remote file `verify` refuses is never
-  downloaded again until its revision changes, and is never overwritten.
+  `Changed` on the upload starts again from the decision. A remote file `verify` refuses is never taken
+  (or checked) again until its content changes, and is never overwritten by a pass.
 - **Hooks** (`trait FileHooks`): `read_local() -> Local { bytes, mark }`, `local_changed_since(mark)`,
   `verify(bytes) -> Result`, `merge(local, remote) -> Merge`, where `Merge` is `Done(bytes, report)` or
-  **`Defer`** (the app cannot merge now — PswManager while the database is locked: the job waits until the
-  app calls `changed` or `sync_now`), and `replace_local(bytes) -> mark`, which saves a verified download or
-  a merge. A mark is the app's string for a version of its local file (a hash, a time, a counter). Uploading
-  the local file when nothing needs merging does not call `merge` (PswManager's lock and quit).
+  **`Defer`** (the app cannot merge now — its data is locked: the job waits until the app calls `changed` or
+  `sync_now`), and `replace_local(bytes, mark) -> Option<mark>`, which saves a verified download or a merge
+  only while the local file is still at `mark`; `None` (the person saved meanwhile) makes the pass decide
+  again, so a local save is never replaced unseen. A mark is the app's string for a version of its local
+  file (a hash, a time, a counter). Uploading the local file when nothing needs merging does not call `merge`
+  (an app that locks its data can still upload on lock and quit).
 - **Linking** an existing remote file to a local one that differs is the app's question (Merge / use remote /
-  keep local); SyncKit gives the three actions. A first pass links by itself when there is no remote file
+  keep local); SyncKit gives the three actions (keep local writes over a file `verify` refused, as the person
+  chose). A first pass links by itself when there is no remote file
   (it uploads, `IfAbsent`) or both are equal; otherwise it reports `Differs`. A linked file the store no
   longer has is reported as `Missing`, the same question.
 - **Shape.** `sync_file(store, path, &mut state, hooks) -> Synced` runs one pass (`Nothing`, `Uploaded`,
@@ -313,7 +318,10 @@ For data that is one file with a format-defined merge (KDBX).
   as `Data`. The app calls them from its `run(job)`, with the `FileState` the engine keeps per dataset and
   store in `synckit.json` (`engine.file_state(dataset, store)`, `engine.keep_file_state(…)` after the call,
   whatever it returned; an empty state forgets it). A store without conditional writes (the clouds, for
-  now) answers `Unsupported`.
+  now) answers `Unsupported` before anything is read. On a folder (`ContentOnly`) the condition is a
+  comparison right before the replace, so a write by another device in that moment is not caught.
+- **What the app shows.** `Deferred` and a refused file (`Data`) are the app's to show: the store's state
+  does not tell them (§5.5). Its `run` may return `Ok` for `Deferred`, so the job is not retried.
 
 ### 6.2 Class B — registers by key, newest wins
 
@@ -437,9 +445,9 @@ engine.store_state("webdav");
 engine.run_now(|job| job.action == Action::Push);      // the last window closing: push what is owed now
 engine.stop();
 
-let mut state = engine.file_state("vault", "webdav");  // class A, in the app's run(job)
-let synced = sync_file(&store, "db.kdbx", &mut state, &hooks);
-engine.keep_file_state("vault", "webdav", state)?;
+let mut state = engine.file_state("notes", "webdav");  // class A, in the app's run(job)
+let synced = sync_file(&store, "notes.dat", &mut state, &hooks);
+engine.keep_file_state("notes", "webdav", state)?;
 
 let cloud = Dropbox::new(platform, setup);             // a store; WebDav::new(&config)?, Folder::new(path)?
 let login = cloud.login().begin()?;                    // open login.url in the browser

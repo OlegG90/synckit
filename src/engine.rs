@@ -852,12 +852,11 @@ mod tests {
 
     #[test]
     fn what_class_a_remembers_survives_a_restart_and_can_be_forgotten() {
-        use crate::store::Revision;
         let dir = tempfile::tempdir().unwrap();
         let script = Script::new(|_| Ok(()));
         let first = Engine::open(dir.path(), Some("pc"), datasets(), script.clone()).unwrap();
         assert_eq!(first.file_state("vault", "webdav"), FileState::default());
-        let file = FileState { revision: Some(Revision::Strong("\"1\"".into())), mark: Some("m".into()), refused: None };
+        let file = FileState { hash: Some("ab".into()), mark: Some("m".into()), refused: None };
         first.keep_file_state("vault", "webdav", file.clone()).unwrap();
         first.keep_file_state("vault", "folder", file.clone()).unwrap();
         let again = Engine::open(dir.path(), None, datasets(), script.clone()).unwrap();
@@ -869,7 +868,7 @@ mod tests {
         assert_eq!(saved.get("files"), None, "nothing left of it");
         // A file this version cannot read is passed over; the rest of the state stays.
         let mut saved = saved;
-        saved["files"] = serde_json::json!({ "vault": { "webdav": { "revision": { "later": 1 } }, "folder": { "mark": "m" } } });
+        saved["files"] = serde_json::json!({ "vault": { "webdav": { "hash": { "later": 1 } }, "folder": { "mark": "m" } } });
         saved["outbox"] = serde_json::json!([{ "job": { "dataset": "positions", "action": "push" }, "attempts": 0, "notBefore": 0 }]);
         std::fs::write(dir.path().join(STATE_FILE), serde_json::to_vec(&saved).unwrap()).unwrap();
         let third = Engine::open(dir.path(), None, datasets(), script).unwrap();
