@@ -329,7 +329,7 @@ For membership (the books in a library, bookmarks, tags).
   app data per element (a name, a size).
 - **Merge:** an element is in the set when its newest `added` across all devices is later than its newest
   `removed`. Adding again after a removal brings it back.
-- **Removal records are kept** (no garbage collection yet, §11).
+- **Removal records** go after `KEEP_MS` (§6.6).
 - **Safety:** a local scan that finds nothing (an unreachable folder looks the same) adds no removals; the
   app passes `scan_empty_is_suspicious` (true by default).
 - **Functions:** `members(store, layout, format)` merges every device's file (removed elements stay in the
@@ -363,6 +363,28 @@ from the app. Book Reader's `positions-<device>.json` and `books-<device>.json` 
 through Book Reader's formats over registers and members; `book-<fingerprint>-<name>` matches class D. A
 legacy file (Book Reader's shared `sync-state.json`, `sync-books.json`) is the layout's `legacy`: read after
 every device's file, never written. SyncKit never renames or reshapes a file an app has already released.
+
+### 6.6 Devices that are gone, and old removals
+
+Every device that ever synced leaves its files in every store. A reinstalled app or a retired device gets a
+new id, and its files are read on every merge from then on.
+
+- **When a device last wrote:** the newest time in its file of a dataset — a register's `time`, a member's
+  latest event (`last_written`). There is no separate heartbeat file: a device that only reads looks quiet,
+  and forgetting it loses nothing (below), it writes its file again the next time it has something to say.
+- **Quiet devices are shown, never removed by themselves.** The app takes the newest time across its
+  datasets and stores and lists the devices quiet for `KEEP_MS` (180 days) with that date; the reader
+  forgets them with a button.
+- **Forgetting keeps the merge the same.** `forget_members` moves the records only the forgotten devices hold,
+  and that win, into this device's own file, then deletes their files. `forget_registers` does the same and
+  returns the records it moved: an app that writes its own registers file whole (Book Reader's positions)
+  keeps them in its own state too, or its next write would drop them. A forgotten device that comes back
+  writes its files again; what it held meanwhile lives on in this device's file.
+- **Old removals go silently.** `tidy_removals` forgets, in this device's own file, an element whose latest
+  event is a removal older than `KEEP_MS`: its addings at once, the removal once no other device's file
+  still adds the element (or it would come back). Every device does it, so the element leaves every file.
+  A device away longer than `KEEP_MS` that still holds an adding brings the element back; that is accepted.
+- The legacy file (§6.5) is never deleted: no device writes it.
 
 ## 7. App integration
 
@@ -486,7 +508,6 @@ and its tests green.
 
 - **Clock** for classes B and C: the device's clock (now), the store's time from its metadata, or a hybrid
   logical clock.
-- **Removal records** in class C: when (if ever) they can be dropped.
 - **WebDAV conditional write:** keep SyncKit's own `PUT`, or contribute `write_with_if_match` to OpenDAL's
   webdav service.
 - **A NAS over https:** pinning (§4.5) as the default, or a real certificate as a setup step.
