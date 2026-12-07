@@ -23,7 +23,7 @@ a cargo feature per store (spec §3); `spikes/` holds the probes the spec relies
 | `src/engine.rs`, `classes.rs` | The background engine and the data classes' files and merge rules |
 | `src/platform.rs`, `runtime.rs`, `secret.rs` | What the app gives (credentials, network, browser), the async runtime, secrets |
 | `src/fake.rs` | A store in memory with faults on demand, for tests |
-| `.github/workflows/ci.yml` | CI: Windows x64 and ARM64 tests, clippy, an Android build, `cargo audit`, and each app in `docs/consumers.md` built and tested against the PR |
+| `.github/workflows/ci.yml` | CI: Windows x64 and ARM64 tests, clippy, an Android build, `cargo audit` |
 | `spikes/opendal-probe` | Probes a store: `webdav-local`, `webdav <url>`, `fs <dir>` |
 | `spikes/size-probe` | What OpenDAL adds to a release binary |
 | `spikes/android-check` | `cargo check` of OpenDAL for `aarch64-linux-android` without the NDK |
@@ -55,14 +55,12 @@ Most changes start in one app's work. They are designed here, for every app in
 - **Second app test:** a feature goes in when two apps need it, or the spec already plans it for a
   second one. Until then, prefer the smallest extension point (a hook, a trait method with a default,
   a field in `Dataset` or the platform) that lets the asking app do it itself.
-- **Prefer additive changes.** A breaking change to the API, a layout or a credential key comes with a
-  new minor version (0.x) and the migration in every app listed, named in the PR.
-- **CI builds every app against the PR:** the *App* jobs in `.github/workflows/ci.yml` check out each
-  app's `main`, patch its `synckit` dependency to the PR (merged into `main`) and run its tests. A red one means
-  the change breaks that app: make it additive, or, for a break that is meant, say so in the *Apps*
-  section with the app's migration; the job stays red until the app has moved.
+- **Keeping the apps compiling is the apps' work.** An app stays on its tag until it moves in its own
+  PR, and adapts to the new API there. A breaking change to the API comes with a new minor version
+  (0.x); SyncKit does not build the apps or wait for them. Layouts and credential keys already in
+  stores are different: they are the users' data (see *Rules*).
 - **The PR has an *Apps* section:** for each app in `docs/consumers.md`, what changes for it (nothing, a
-  new option, a required change), and the request's issue (`Closes #n`).
+  new option, what it must change when it moves to the new tag), and the request's issue (`Closes #n`).
 - Record design decisions that change what SyncKit promises in the spec, in the same branch; the
   maintainer's decisions log (see `CLAUDE.md`) gets one line per decision.
 

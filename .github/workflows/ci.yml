@@ -1,7 +1,6 @@
 # Builds and tests the library on every pull request against main and on every
 # push to main (a merged pull request), as spec §9 asks: Windows x64 and ARM64
-# build and test, an Android arm64 build, clippy and cargo audit. Beyond the
-# spec, the apps in docs/consumers.md are built and tested against this commit.
+# build and test, an Android arm64 build, clippy and cargo audit.
 name: CI
 
 on:
@@ -85,56 +84,3 @@ jobs:
         with:
           tool: cargo-audit
       - run: cargo audit
-
-  # Each app in docs/consumers.md, at its main, built and tested with its SyncKit
-  # dependency patched to this checkout: a change that breaks an app fails here,
-  # not in the app's PR that moves to the next tag. A debug build needs no
-  # frontend: Tauri reads `frontendDist` only with `custom-protocol` (release).
-  apps:
-    name: App (${{ matrix.name }})
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: Book Reader
-            repository: OlegG90/book-reader
-            crate: src-tauri
-            features: sync
-          # An app joins in the PR that adds it to docs/consumers.md.
-          # PswManager joins at adoption step 3, once it depends on SyncKit:
-          # - name: PswManager
-          #   repository: OlegG90/pswmanager
-          #   crate: <the crate that depends on synckit>
-          #   features: <its sync feature, if any>
-    runs-on: windows-latest
-    defaults:
-      run:
-        shell: pwsh
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          path: synckit
-      - uses: actions/checkout@v7
-        with:
-          repository: ${{ matrix.repository }}
-          ref: main
-          path: app
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: app/${{ matrix.crate }}
-      # The patch goes into the app's own Cargo config, so its Cargo.toml stays
-      # as it is (a TOML literal string keeps the backslashes). A patch whose URL
-      # differs from the app's dependency is ignored and the app would build
-      # against its tag, so check that it now takes SyncKit from this checkout.
-      - name: Point the app at this SyncKit
-        working-directory: app/${{ matrix.crate }}
-        run: |
-          $synckit = Join-Path $env:GITHUB_WORKSPACE synckit
-          New-Item -ItemType Directory -Force .cargo | Out-Null
-          Add-Content .cargo/config.toml "`n[patch.`"https://github.com/OlegG90/synckit`"]`nsynckit = { path = '$synckit' }"
-          $source = cargo tree -i synckit --depth 0 --features "${{ matrix.features }}"
-          if ($source -notlike "*($synckit)") { throw "The patch is not used: $source" }
-      - name: Test
-        working-directory: app/${{ matrix.crate }}
-        run: cargo test --features "${{ matrix.features }}"
