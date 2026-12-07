@@ -37,3 +37,33 @@ pub(crate) fn error(e: opendal::Error, label: &str, what: &str, denied: Kind) ->
     };
     StoreError::new(kind, format!("{label} {what} failed: {said}"))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn kind(e: opendal::Error, denied: Kind) -> Kind {
+        error(e, "The store", "read", denied).kind
+    }
+
+    #[test]
+    fn failures_are_sorted_into_the_store_kinds() {
+        assert_eq!(kind(opendal::Error::new(ErrorKind::NotFound, "gone"), Kind::SignIn), Kind::NotFound);
+        assert_eq!(kind(opendal::Error::new(ErrorKind::PermissionDenied, "403"), Kind::SignIn), Kind::SignIn);
+        assert_eq!(kind(opendal::Error::new(ErrorKind::PermissionDenied, "403"), Kind::Busy), Kind::Busy, "a folder's file in use");
+        assert_eq!(kind(opendal::Error::new(ErrorKind::RateLimited, "429"), Kind::SignIn), Kind::RateLimited { after: None });
+        assert_eq!(kind(opendal::Error::new(ErrorKind::ConditionNotMatch, "412"), Kind::SignIn), Kind::Changed);
+        assert_eq!(kind(opendal::Error::new(ErrorKind::AlreadyExists, "exists"), Kind::SignIn), Kind::Changed);
+        assert_eq!(kind(opendal::Error::new(ErrorKind::Unsupported, "no"), Kind::SignIn), Kind::Unsupported);
+        assert_eq!(kind(opendal::Error::new(ErrorKind::Unexpected, "invalid peer certificate: UnknownIssuer"), Kind::SignIn), Kind::Certificate);
+        assert_eq!(kind(opendal::Error::new(ErrorKind::Unexpected, "rename failed (os error 32)"), Kind::SignIn), Kind::Busy);
+        assert_eq!(kind(opendal::Error::new(ErrorKind::Unexpected, "connection reset").set_temporary(), Kind::SignIn), Kind::Offline);
+        assert_eq!(kind(opendal::Error::new(ErrorKind::Unexpected, "500"), Kind::SignIn), Kind::Http { status: 0 });
+    }
+
+    #[test]
+    fn the_message_names_the_store_and_what_failed() {
+        let e = error(opendal::Error::new(ErrorKind::NotFound, "gone"), "WebDAV", "read", Kind::SignIn);
+        assert!(e.message.starts_with("WebDAV read failed: "), "{}", e.message);
+    }
+}

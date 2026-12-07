@@ -10,6 +10,9 @@ mod platform;
 mod secret;
 mod store;
 
+#[cfg(test)]
+mod fake;
+
 #[cfg(any(feature = "dropbox", feature = "gdrive", feature = "onedrive"))]
 mod cloud;
 #[cfg(feature = "dal")]

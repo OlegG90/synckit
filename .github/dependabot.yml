@@ -1,0 +1,12 @@
+# Weekly updates for the library's crates and the CI actions (spec §9). The
+# spikes keep their own lock files and are left out.
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly

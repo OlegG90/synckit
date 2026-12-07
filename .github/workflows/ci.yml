@@ -1,0 +1,86 @@
+# Builds and tests the library on every pull request against main and on every
+# push to main (a merged pull request), as spec §9 asks: Windows x64 and ARM64
+# build and test, an Android arm64 build, clippy and cargo audit.
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: Test (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows x64
+            os: windows-latest
+            clippy: true
+          - name: Windows ARM64
+            os: windows-11-arm
+            clippy: false
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      # ring compiles C with clang on ARM64; .cargo/config.toml points at LLVM's default place.
+      - name: LLVM for ring
+        if: runner.arch == 'ARM64'
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "C:/Program Files/LLVM/bin/clang.exe")) { choco install llvm -y --no-progress }
+          & "C:/Program Files/LLVM/bin/clang.exe" --version
+      - name: Clippy
+        if: matrix.clippy
+        run: |
+          cargo clippy --all-targets -- -D warnings
+          cargo clippy --all-targets --no-default-features -- -D warnings
+      - name: Test, every store
+        run: cargo test
+      - name: Test, the engine and the classes alone
+        run: cargo test --no-default-features
+
+  android:
+    name: Build (Android arm64)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2
+      # ring compiles C with the NDK's clang (spec §9).
+      - name: Build
+        run: |
+          bin="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CC_aarch64_linux_android="$bin/aarch64-linux-android24-clang"
+          export AR_aarch64_linux_android="$bin/llvm-ar"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$bin/aarch64-linux-android24-clang"
+          cargo build --target aarch64-linux-android
+
+  audit:
+    name: Audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+      - run: cargo audit

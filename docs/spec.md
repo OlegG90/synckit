@@ -328,7 +328,9 @@ For membership (the books in a library, bookmarks, tags).
 - **Record:** `{ "key": …, "added": <ms>, "removed": <ms or null>, "device": <id> }` plus optional
   app data per element (a name, a size).
 - **Merge:** an element is in the set when its newest `added` across all devices is later than its newest
-  `removed`. Adding again after a removal brings it back.
+  `removed`. Adding again after a removal brings it back. Per key the record of the latest event is kept;
+  at the same time a removal wins over an adding, then the greater device id, so any order of the same
+  records merges alike.
 - **Removal records** go after `KEEP_MS` (§6.6).
 - **Safety:** a local scan that finds nothing (an unreachable folder looks the same) adds no removals; the
   app passes `scan_empty_is_suspicious` (true by default).
@@ -476,6 +478,15 @@ and keeps it, and SyncKit's engine names stores by id only.
   (fixtures from Book Reader and PswManager).
 - **CI:** Windows x64 and ARM64 build and test; Android arm64 build (the NDK's clang for ring); `cargo
   clippy`, `cargo audit`, Dependabot.
+
+Built so far: the fake store is `src/fake.rs` (a fault answers the next call of its kind; a file can vanish
+right after a listing), and the classes' matrix runs against it (`classes::matrix`), with the engine's
+offline-and-back case. The property tests draw records from fixed seeds, so a failure names the seed that
+shows it. CI is `.github/workflows/ci.yml`, on every pull request against `main` and every push to it;
+`cargo clippy` fails on a warning. Not built yet: the compatibility fixtures (they come with each app's
+move to SyncKit), and the matrix's cases that only class A meets (with class A): another device's write
+between decision and upload, and a weak tag right after a write (classes B and C write their own files
+without a condition, so neither reaches them).
 
 ## 10. Adoption
 

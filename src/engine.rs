@@ -681,6 +681,9 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::classes::{registers, write_own, Json, Layout, Register};
+    use crate::fake::{FakeStore, Op};
+    use std::sync::PoisonError;
 
     fn push(store: &str, key: &str) -> Job {
         Job::new("positions", Action::Push).key(key).store(store)
@@ -707,7 +710,8 @@ mod tests {
     impl Handler for Script {
         fn run(&self, job: &Job) -> Result<(), StoreError> {
             self.ran.lock().unwrap().push(job.clone());
-            (self.answer.lock().unwrap())(job)
+            // A job that panics poisons the lock; the next job still gets an answer.
+            (self.answer.lock().unwrap_or_else(PoisonError::into_inner))(job)
         }
         fn stores(&self, _dataset: &str) -> Vec<String> {
             vec!["dropbox".into(), "kosync".into()]
@@ -970,5 +974,188 @@ mod tests {
         let before = now_ms();
         engine.changed("positions", Some("fp"), Value::Null);
         assert!(engine.outbox().iter().all(|p| p.not_before >= before + 2_000));
+    }
+
+    #[test]
+    fn a_broken_state_file_starts_over() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(STATE_FILE), b"{ half a fi").unwrap();
+        let engine = Engine::open(dir.path(), None, datasets(), Script::new(|_| Ok(()))).unwrap();
+        assert_eq!((engine.device_id().len(), engine.outbox().len()), (32, 0));
+        let again: StateFile = serde_json::from_slice(&std::fs::read(dir.path().join(STATE_FILE)).unwrap()).unwrap();
+        assert_eq!(again.device_id, engine.device_id(), "the file is whole again");
+    }
+
+    #[test]
+    fn what_a_newer_version_wrote_is_passed_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = serde_json::json!({
+            "version": 1,
+            "deviceId": "pc",
+            "futureField": true,
+            "outbox": [
+                { "job": { "dataset": "positions", "action": "push", "key": "fp", "store": "kosync" }, "attempts": 2, "notBefore": 5 },
+                { "job": { "dataset": "positions", "action": "teleport" } }
+            ],
+            "blocked": {
+                "dropbox": { "state": "signIn", "message": "sign in again" },
+                "gdrive": { "state": "somethingNew" },
+                "onedrive": { "state": "idle", "lastOk": 1 }
+            }
+        });
+        std::fs::write(dir.path().join(STATE_FILE), file.to_string()).unwrap();
+        let engine = Engine::open(dir.path(), None, datasets(), Script::new(|_| Ok(()))).unwrap();
+        assert_eq!(engine.device_id(), "pc");
+        assert_eq!(engine.outbox(), [Pending { job: push("kosync", "fp"), attempts: 2, not_before: 5, full: false }]);
+        assert!(matches!(engine.store_state("dropbox"), StoreState::SignIn { .. }));
+        assert_eq!(engine.store_state("gdrive"), StoreState::Unknown);
+        assert_eq!(engine.store_state("onedrive"), StoreState::Unknown, "only a block is kept");
+    }
+
+    #[test]
+    fn the_state_file_keeps_its_released_shape() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = engine(dir.path(), Script::new(|_| Ok(())));
+        engine.queue([push("kosync", "fp").payload(serde_json::json!({ "cfi": "a" })), Job::new("files", Action::Reconcile)]).unwrap();
+        let file: Value = serde_json::from_slice(&std::fs::read(dir.path().join(STATE_FILE)).unwrap()).unwrap();
+        assert_eq!(
+            file,
+            serde_json::json!({
+                "version": 1,
+                "deviceId": "pc",
+                "outbox": [
+                    { "job": { "dataset": "positions", "action": "push", "key": "fp", "store": "kosync", "payload": { "cfi": "a" } }, "attempts": 0, "notBefore": 0 },
+                    { "job": { "dataset": "files", "action": "reconcile" }, "attempts": 0, "notBefore": 0 }
+                ]
+            })
+        );
+    }
+
+    #[test]
+    fn sync_now_tries_stores_waiting_for_the_person_and_waiting_jobs_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let signed_in = Arc::new(AtomicBool::new(false));
+        let answer = signed_in.clone();
+        let script = Script::new(move |_| if answer.load(Ordering::SeqCst) { Ok(()) } else { Err(StoreError::new(Kind::SignIn, "sign in again")) });
+        let engine = engine(dir.path(), script.clone());
+        engine.queue([push("dropbox", "fp")]).unwrap();
+        engine.round(now_ms(), |_| true);
+        assert!(engine.outbox()[0].not_before > now_ms());
+        signed_in.store(true, Ordering::SeqCst);
+        engine.sync_now();
+        engine.round(now_ms(), |_| true);
+        assert!(engine.outbox().is_empty());
+        assert!(matches!(engine.store_state("dropbox"), StoreState::Idle { .. }));
+        let reopened = Engine::open(dir.path(), Some("pc"), datasets(), script).unwrap();
+        assert_eq!(reopened.store_state("dropbox"), StoreState::Unknown, "the block is gone from the file too");
+    }
+
+    #[test]
+    fn a_job_that_panics_counts_as_failed_and_the_round_goes_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = Script::new(|job| match job.store.as_deref() {
+            Some("kosync") => panic!("a bug in the app's handler"),
+            _ => Ok(()),
+        });
+        let engine = engine(dir.path(), script.clone());
+        engine.queue([push("kosync", "a"), push("dropbox", "b")]).unwrap();
+        engine.round(now_ms(), |_| true);
+        let left = engine.outbox();
+        assert_eq!((left.len(), left[0].job.store.as_deref(), left[0].attempts), (1, Some("kosync"), 1));
+        assert!(matches!(engine.store_state("kosync"), StoreState::Error { .. }));
+        assert!(matches!(engine.store_state("dropbox"), StoreState::Idle { .. }));
+    }
+
+    #[test]
+    fn a_store_state_follows_its_last_job() {
+        let error = |kind| Err(StoreError::new(kind, "no"));
+        assert!(matches!(state_after(&error(Kind::Certificate), 1, &StoreState::Unknown), Some(ref s @ StoreState::Certificate { .. }) if blocks(s)));
+        for kind in [Kind::Offline, Kind::Full, Kind::Busy, Kind::RateLimited { after: None }] {
+            assert!(matches!(state_after(&error(kind), 1, &StoreState::Unknown), Some(StoreState::Waiting { .. })), "{kind:?}");
+        }
+        for kind in [Kind::NotConnected, Kind::Data, Kind::NotFound, Kind::Changed] {
+            assert_eq!(state_after(&error(kind), 1, &StoreState::Idle { last_ok: 0 }), None, "{kind:?}");
+        }
+        let first = state_after(&error(Kind::Http { status: 500 }), 10, &StoreState::Idle { last_ok: 0 }).unwrap();
+        let second = state_after(&error(Kind::Http { status: 502 }), 20, &first).unwrap();
+        assert_eq!(second, StoreState::Error { message: "no".into(), since: 10 }, "the failure lasts since its first time");
+    }
+
+    #[test]
+    fn the_app_hears_of_a_state_only_when_it_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = Script::new(|_| Ok(()));
+        let engine = engine(dir.path(), script.clone());
+        engine.queue([push("dropbox", "a")]).unwrap();
+        engine.round(now_ms(), |_| true);
+        engine.queue([push("dropbox", "b")]).unwrap();
+        engine.round(now_ms(), |_| true);
+        assert_eq!(script.events.lock().unwrap().len(), 1, "idle, then idle again");
+    }
+
+    #[test]
+    fn a_dataset_is_compared_again_once_its_interval_passed() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = engine(dir.path(), Script::new(|_| Ok(())));
+        let mut last = HashMap::new();
+        let now = now_ms();
+        engine.reconcile(now, &mut last);
+        assert_eq!(engine.outbox().len(), 1, "compared at the start");
+        engine.update(Vec::clear).unwrap();
+        engine.reconcile(now + 1_000, &mut last);
+        assert!(engine.outbox().is_empty(), "not yet");
+        engine.reconcile(now + 600_000, &mut last);
+        assert_eq!(engine.outbox().len(), 1);
+    }
+
+    #[test]
+    fn the_worker_sleeps_until_the_next_job_it_can_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = Script::new(|_| Err(StoreError::new(Kind::SignIn, "sign in again")));
+        let engine = engine(dir.path(), script);
+        assert_eq!(engine.sleep_for(0), IDLE_MS, "nothing waits");
+        engine.queue([push("kosync", "a")]).unwrap();
+        engine.update(|outbox| outbox[0].not_before = 5_000).unwrap();
+        assert_eq!(engine.sleep_for(0), 5_000);
+        assert_eq!(engine.sleep_for(4_900), 1_000, "never a busy loop");
+        engine.queue([push("dropbox", "a")]).unwrap();
+        engine.run_now(|job| job.store.as_deref() == Some("dropbox"));
+        engine.update(|outbox| outbox.iter_mut().for_each(|p| p.not_before = 0)).unwrap();
+        assert_eq!(engine.sleep_for(0), 1_000, "the kosync job is due");
+        engine.update(|outbox| outbox.retain(|p| p.job.store.as_deref() == Some("dropbox"))).unwrap();
+        assert_eq!(engine.sleep_for(0), IDLE_MS, "a blocked store's job is not waited for");
+    }
+
+    /// A handler that writes positions to a store as class B records.
+    struct Positions {
+        store: FakeStore,
+    }
+
+    impl Handler for Positions {
+        fn run(&self, job: &Job) -> Result<(), StoreError> {
+            let record = Register { key: job.key.clone().unwrap(), value: job.payload.clone(), time: 1, device: "pc".into() };
+            write_own(&self.store, &Layout::of(&job.dataset), "pc", &Json, &[record])
+        }
+        fn stores(&self, _dataset: &str) -> Vec<String> {
+            vec!["fake".into()]
+        }
+    }
+
+    #[test]
+    fn a_store_offline_and_back_gets_the_change_it_missed() {
+        let dir = tempfile::tempdir().unwrap();
+        let handler = Arc::new(Positions { store: FakeStore::new() });
+        let engine = Engine::open(dir.path(), Some("pc"), datasets(), handler.clone()).unwrap();
+        handler.store.fail(Op::Put, Kind::Offline);
+        engine.changed("positions", Some("fp"), serde_json::json!({ "cfi": "a" }));
+        engine.round(now_ms(), |_| true);
+        assert!(matches!(engine.store_state("fake"), StoreState::Waiting { .. }));
+        assert_eq!(handler.store.bytes("positions-pc.json"), None);
+        // The network is back.
+        engine.sync_now();
+        engine.round(now_ms(), |_| true);
+        assert!(engine.outbox().is_empty());
+        let merged = registers(&handler.store, &Layout::of("positions"), &Json).unwrap().unwrap();
+        assert_eq!(merged["fp"].value, serde_json::json!({ "cfi": "a" }));
     }
 }
