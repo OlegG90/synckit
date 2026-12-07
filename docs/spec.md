@@ -312,13 +312,13 @@ For data that is one file with a format-defined merge (KDBX).
   chose). A first pass links by itself when there is no remote file
   (it uploads, `IfAbsent`) or both are equal; otherwise it reports `Differs`. A linked file the store no
   longer has is reported as `Missing`, the same question.
-- **Shape.** `sync_file(store, path, &mut state, hooks) -> Synced` runs one pass (`Nothing`, `Uploaded`,
-  `Downloaded`, `Merged(report)`, `Deferred`, `Differs`, `Missing`); `link_file(…, Link)` answers the
-  question. A pass starts again from its decision on `Changed`, up to 5 times. A refused remote file fails
-  as `Data`. The app calls them from its `run(job)`, with the `FileState` the engine keeps per dataset and
-  store in `synckit.json` (`engine.file_state(dataset, store)`, `engine.keep_file_state(…)` after the call,
-  whatever it returned; an empty state forgets it). A store without conditional writes (the clouds, for
-  now) answers `Unsupported` before anything is read. On a folder (`ContentOnly`) the condition is a
+- **Shape.** `engine.sync_file(dataset, store, path, hooks) -> Synced` runs one pass (`Nothing`, `Uploaded`,
+  `Downloaded`, `Merged(report)`, `Deferred`, `Differs`, `Missing`); `engine.link_file(…, Link)` answers the
+  question; `engine.forget_file(dataset, store)` unlinks. The app calls them from its `run(job)`. What
+  SyncKit remembers is kept per dataset and store in `synckit.json`, after every pass whatever it returned,
+  and written only when it changed. A pass starts again from its decision on `Changed`, up to 5 times. A
+  refused remote file fails as `Data`. A store without conditional writes (the clouds, for now) answers
+  `Unsupported` before anything is read. On a folder (`ContentOnly`) the condition is a
   comparison right before the replace, so a write by another device in that moment is not caught.
 - **What the app shows.** `Deferred` and a refused file (`Data`) are the app's to show: the store's state
   does not tell them (§5.5). Its `run` may return `Ok` for `Deferred`, so the job is not retried.
@@ -445,9 +445,7 @@ engine.store_state("webdav");
 engine.run_now(|job| job.action == Action::Push);      // the last window closing: push what is owed now
 engine.stop();
 
-let mut state = engine.file_state("notes", "webdav");  // class A, in the app's run(job)
-let synced = sync_file(&store, "notes.dat", &mut state, &hooks);
-engine.keep_file_state("notes", "webdav", state)?;
+let synced = engine.sync_file("notes", &store, "notes.dat", &hooks)?;  // class A, in the app's run(job)
 
 let cloud = Dropbox::new(platform, setup);             // a store; WebDav::new(&config)?, Folder::new(path)?
 let login = cloud.login().begin()?;                    // open login.url in the browser

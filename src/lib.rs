@@ -42,7 +42,7 @@ pub use classes::{
 };
 pub use engine::{now_ms, Action, Dataset, Engine, Event, Handler, Job, Pending, StoreState, MAX_ATTEMPTS, STATE_FILE};
 pub use error::{Kind, StoreError};
-pub use file::{link_file, sync_file, FileHooks, FileState, Link, Local, Merge, Synced};
+pub use file::{FileHooks, Link, Local, Merge, Synced};
 pub use platform::{Network, Platform};
 pub use secret::Secret;
 pub use store::{sha256_hex, Caps, MAX_LISTING, Conditional, Entry, Precondition, Quota, Revision, Store};
