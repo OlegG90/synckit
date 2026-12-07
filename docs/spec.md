@@ -331,7 +331,7 @@ For membership (the books in a library, bookmarks, tags).
   `removed`. Adding again after a removal brings it back. Per key the record of the latest event is kept;
   at the same time a removal wins over an adding, then the greater device id, so any order of the same
   records merges alike.
-- **Removal records are kept** (no garbage collection yet, §11).
+- **Removal records** go after `KEEP_MS` (§6.6).
 - **Safety:** a local scan that finds nothing (an unreachable folder looks the same) adds no removals; the
   app passes `scan_empty_is_suspicious` (true by default).
 - **Functions:** `members(store, layout, format)` merges every device's file (removed elements stay in the
@@ -365,6 +365,28 @@ from the app. Book Reader's `positions-<device>.json` and `books-<device>.json` 
 through Book Reader's formats over registers and members; `book-<fingerprint>-<name>` matches class D. A
 legacy file (Book Reader's shared `sync-state.json`, `sync-books.json`) is the layout's `legacy`: read after
 every device's file, never written. SyncKit never renames or reshapes a file an app has already released.
+
+### 6.6 Devices that are gone, and old removals
+
+Every device that ever synced leaves its files in every store. A reinstalled app or a retired device gets a
+new id, and its files are read on every merge from then on.
+
+- **When a device last wrote:** the newest time in its file of a dataset — a register's `time`, a member's
+  latest event (`last_written`). There is no separate heartbeat file: a device that only reads looks quiet,
+  and forgetting it loses nothing (below), it writes its file again the next time it has something to say.
+- **Quiet devices are shown, never removed by themselves.** The app takes the newest time across its
+  datasets and stores and lists the devices quiet for `KEEP_MS` (180 days) with that date; the reader
+  forgets them with a button.
+- **Forgetting keeps the merge the same.** `forget_members` moves the records only the forgotten devices hold,
+  and that win, into this device's own file, then deletes their files. `forget_registers` does the same and
+  returns the records it moved: an app that writes its own registers file whole (Book Reader's positions)
+  keeps them in its own state too, or its next write would drop them. A forgotten device that comes back
+  writes its files again; what it held meanwhile lives on in this device's file.
+- **Old removals go silently.** `tidy_removals` forgets, in this device's own file, an element whose latest
+  event is a removal older than `KEEP_MS`: its addings at once, the removal once no other device's file
+  still adds the element (or it would come back). Every device does it, so the element leaves every file.
+  A device away longer than `KEEP_MS` that still holds an adding brings the element back; that is accepted.
+- The legacy file (§6.5) is never deleted: no device writes it.
 
 ## 7. App integration
 
@@ -475,7 +497,7 @@ every store an app syncs with, the clouds included; how an app gets there depend
 |---|---|---|
 | 0 | Spike: OpenDAL, the NAS's WebDAV, a UNC folder, builds, size | done (29.11.2026) |
 | 1 | This specification | done (29.11.2026) |
-| 2 | **Book Reader, all at once:** WebDAV and a folder through SyncKit; its engine and classes B, C, D become SyncKit's; **its three clouds move over as they are** (§4.2). KOSync's client stays the app's; to the engine it is one more store id, so there is one engine | done on branches (6.12.2026), merged with SyncKit's first tag |
+| 2 | **Book Reader, all at once:** WebDAV and a folder through SyncKit; its engine and classes B, C, D become SyncKit's; **its three clouds move over as they are** (§4.2). KOSync's client stays the app's; to the engine it is one more store id, so there is one engine | done (7.12.2026): SyncKit v0.1.0, Book Reader PR #154 |
 | 3 | **PswManager, in parts:** WebDAV and a folder through SyncKit, class A with its KeePass merge as the hook. A database synced with a cloud keeps the app's own code for now | WebDAV in PswManager, after Book Reader |
 | 4 | **PswManager's clouds** move onto SyncKit's clients: the differences between the two apps' cloud code are listed and settled first (errors, retries, Drive duplicates, name escaping), and the conditional uploads class A needs are added | when PswManager's cloud code has to change |
 | 5 | Clouds rebuilt on OpenDAL — optional, only for a reason (a fix OpenDAL already has, less code); its conditional writes confirmed per cloud first | when there is a reason |
@@ -497,7 +519,6 @@ and its tests green.
 
 - **Clock** for classes B and C: the device's clock (now), the store's time from its metadata, or a hybrid
   logical clock.
-- **Removal records** in class C: when (if ever) they can be dropped.
 - **WebDAV conditional write:** keep SyncKit's own `PUT`, or contribute `write_with_if_match` to OpenDAL's
   webdav service.
 - **A NAS over https:** pinning (§4.5) as the default, or a real certificate as a setup step.

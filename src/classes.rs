@@ -12,6 +12,10 @@ use std::collections::HashMap;
 /// The largest records file read (spec §8): a bigger one is not a dataset's.
 pub const MAX_RECORDS_BYTES: u64 = 16 * 1024 * 1024;
 
+/// How long a device may go without writing before the app offers to forget
+/// it, and how long a removal is kept (spec §6.6): 180 days.
+pub const KEEP_MS: u64 = 180 * 24 * 60 * 60 * 1000;
+
 /// Where a dataset's files are: `<prefix><device id><suffix>` per device, and
 /// a legacy shared file earlier versions of the app wrote, read and never
 /// written.
@@ -31,6 +35,11 @@ impl Layout {
     /// This device's own file.
     pub fn own(&self, device: &str) -> String {
         format!("{}{device}{}", self.prefix, self.suffix)
+    }
+
+    /// The device whose own file this is; `None` for any other name.
+    pub fn device_of<'a>(&self, name: &'a str) -> Option<&'a str> {
+        name.strip_prefix(self.prefix.as_str())?.strip_suffix(self.suffix.as_str()).filter(|id| !id.is_empty())
     }
 
     /// Every device's file in a listing, in name order, then the legacy file
@@ -61,6 +70,24 @@ impl Register {
     /// greater device id.
     pub fn beats(&self, other: &Register) -> bool {
         (self.time, &self.device) > (other.time, &other.device)
+    }
+}
+
+/// A record with the time of its latest event, to tell when a device last
+/// wrote (spec §6.6).
+pub trait Timed {
+    fn time(&self) -> u64;
+}
+
+impl Timed for Register {
+    fn time(&self) -> u64 {
+        self.time
+    }
+}
+
+impl Timed for Member {
+    fn time(&self) -> u64 {
+        self.event_time()
     }
 }
 
@@ -147,14 +174,13 @@ fn read_records(store: &dyn Store, name: &str, listed_size: u64) -> Result<Vec<u
     Ok(bytes)
 }
 
-/// Every device's records of a dataset, or `None` when no device ever wrote
-/// one. A file that is not the dataset's (another device's broken or
-/// oversized file) is passed over, so it never stops the rest; a store that
-/// can't be read fails.
-fn all<R>(store: &dyn Store, layout: &Layout, format: &dyn Format<R>) -> Result<Option<Vec<R>>, StoreError> {
+/// Each device's records of a dataset, by file name. A file that is not the
+/// dataset's (another device's broken or oversized file) is passed over, so it
+/// never stops the rest; a store that can't be read fails.
+fn per_file<R>(store: &dyn Store, layout: &Layout, format: &dyn Format<R>) -> Result<Vec<(String, Vec<R>)>, StoreError> {
     let listing = store.list("")?;
     let listed: Vec<String> = listing.iter().map(|e| e.name.clone()).collect();
-    let mut found: Option<Vec<R>> = None;
+    let mut found = Vec::new();
     for name in layout.files(&listed) {
         let size = listing.iter().find(|e| e.name == name).map_or(0, |e| e.size);
         let bytes = match read_records(store, &name, size) {
@@ -164,28 +190,31 @@ fn all<R>(store: &dyn Store, layout: &Layout, format: &dyn Format<R>) -> Result<
             Err(e) => return Err(e),
         };
         if let Ok(records) = format.parse(&bytes) {
-            found.get_or_insert_with(Vec::new).extend(records);
+            found.push((name, records));
         }
     }
     Ok(found)
 }
 
-/// Every device's registers merged: per key, the newest record (spec §6.2).
-/// `None` when no device ever wrote one.
-pub fn registers(store: &dyn Store, layout: &Layout, format: &dyn Format<Register>) -> Result<Option<HashMap<String, Register>>, StoreError> {
-    Ok(all(store, layout, format)?.map(|records| newest(records, |r| &r.key, Register::beats)))
+/// Every device's records of a dataset, or `None` when no device ever wrote
+/// one (see `per_file`).
+fn all<R>(store: &dyn Store, layout: &Layout, format: &dyn Format<R>) -> Result<Option<Vec<R>>, StoreError> {
+    let files = per_file(store, layout, format)?;
+    Ok((!files.is_empty()).then(|| files.into_iter().flat_map(|(_, records)| records).collect()))
 }
 
-/// Every device's members merged: per key, the record of the latest event, so
-/// an element is in the set when its newest adding is later than its newest
-/// removal (spec §6.3). Removed elements stay in the map, `present()` false.
-/// `None` when no device ever wrote one.
-pub fn members(store: &dyn Store, layout: &Layout, format: &dyn Format<Member>) -> Result<Option<HashMap<String, Member>>, StoreError> {
-    Ok(all(store, layout, format)?.map(|records| newest(records, |r| &r.key, Member::beats)))
+/// Registers merged: per key, the newest record.
+fn merge_registers(records: impl IntoIterator<Item = Register>) -> HashMap<String, Register> {
+    newest(records, |r| &r.key, Register::beats)
+}
+
+/// Members merged: per key, the record of the latest event.
+fn merge_members(records: impl IntoIterator<Item = Member>) -> HashMap<String, Member> {
+    newest(records, |r| &r.key, Member::beats)
 }
 
 /// Per key, the record that beats every other of its key.
-fn newest<R>(records: Vec<R>, key: fn(&R) -> &String, beats: fn(&R, &R) -> bool) -> HashMap<String, R> {
+fn newest<R>(records: impl IntoIterator<Item = R>, key: fn(&R) -> &String, beats: fn(&R, &R) -> bool) -> HashMap<String, R> {
     let mut merged: HashMap<String, R> = HashMap::new();
     for record in records {
         if merged.get(key(&record)).is_none_or(|have| beats(&record, have)) {
@@ -195,6 +224,20 @@ fn newest<R>(records: Vec<R>, key: fn(&R) -> &String, beats: fn(&R, &R) -> bool)
     merged
 }
 
+/// Every device's registers merged: per key, the newest record (spec §6.2).
+/// `None` when no device ever wrote one.
+pub fn registers(store: &dyn Store, layout: &Layout, format: &dyn Format<Register>) -> Result<Option<HashMap<String, Register>>, StoreError> {
+    Ok(all(store, layout, format)?.map(merge_registers))
+}
+
+/// Every device's members merged: per key, the record of the latest event, so
+/// an element is in the set when its newest adding is later than its newest
+/// removal (spec §6.3). Removed elements stay in the map, `present()` false.
+/// `None` when no device ever wrote one.
+pub fn members(store: &dyn Store, layout: &Layout, format: &dyn Format<Member>) -> Result<Option<HashMap<String, Member>>, StoreError> {
+    Ok(all(store, layout, format)?.map(merge_members))
+}
+
 /// Writes this device's own file. Only this device writes it, so nothing
 /// needs reading first and no condition is needed.
 pub fn write_own<R>(store: &dyn Store, layout: &Layout, device: &str, format: &dyn Format<R>, records: &[R]) -> Result<(), StoreError> {
@@ -202,17 +245,118 @@ pub fn write_own<R>(store: &dyn Store, layout: &Layout, device: &str, format: &d
     store.put(&layout.own(device), &bytes, Precondition::None).map(|_| ())
 }
 
-/// This device's own members, read back from the store. A missing file is an
-/// empty set. A broken one is `Data` and a store that can't be read fails,
-/// so a write never drops what the file held: an app that would rather start
-/// the file over says so by handling `Data`.
-pub fn own_members(store: &dyn Store, layout: &Layout, device: &str, format: &dyn Format<Member>) -> Result<Vec<Member>, StoreError> {
+/// This device's own records, read back from the store. A missing file is
+/// empty. A broken one is `Data` and a store that can't be read fails, so a
+/// write never drops what the file held.
+fn own_records<R>(store: &dyn Store, layout: &Layout, device: &str, format: &dyn Format<R>) -> Result<Vec<R>, StoreError> {
     let name = layout.own(device);
     match read_records(store, &name, 0) {
         Ok(bytes) => format.parse(&bytes).map_err(|e| StoreError::data(format!("{name} in {} is broken: {e}", store.label()))),
         Err(e) if e.kind == Kind::NotFound => Ok(Vec::new()),
         Err(e) => Err(e),
     }
+}
+
+/// This device's own members, read back from the store. A missing file is an
+/// empty set. A broken one is `Data` and a store that can't be read fails,
+/// so a write never drops what the file held: an app that would rather start
+/// the file over says so by handling `Data`.
+pub fn own_members(store: &dyn Store, layout: &Layout, device: &str, format: &dyn Format<Member>) -> Result<Vec<Member>, StoreError> {
+    own_records(store, layout, device, format)
+}
+
+/// When each other device last wrote this dataset: the newest time in its
+/// file (spec §6.6). The app takes the newest across its datasets and stores,
+/// and offers to forget a device quiet for `KEEP_MS`.
+pub fn last_written<R: Timed>(store: &dyn Store, layout: &Layout, device: &str, format: &dyn Format<R>) -> Result<HashMap<String, u64>, StoreError> {
+    let files = per_file(store, layout, format)?;
+    Ok(files
+        .iter()
+        .filter_map(|(name, records)| {
+            let id = layout.device_of(name).filter(|id| *id != device)?;
+            Some((id.to_string(), records.iter().map(Timed::time).max().unwrap_or(0)))
+        })
+        .collect())
+}
+
+/// The files of `gone` devices, and the records of the rest.
+fn split_gone<'a, R>(files: &'a [(String, Vec<R>)], layout: &Layout, gone: &[String]) -> (Vec<&'a (String, Vec<R>)>, Vec<&'a R>) {
+    let is_gone = |name: &str| layout.device_of(name).is_some_and(|id| gone.iter().any(|g| g == id));
+    let (forgotten, kept): (Vec<_>, Vec<_>) = files.iter().partition(|(name, _)| is_gone(name));
+    (forgotten, kept.into_iter().flat_map(|(_, records)| records).collect())
+}
+
+/// Deletes the files of forgotten devices; one already gone is fine.
+fn drop_files<R>(store: &dyn Store, files: &[&(String, Vec<R>)]) -> Result<(), StoreError> {
+    for (name, _) in files {
+        match store.delete(name, Precondition::None) {
+            Err(e) if e.kind != Kind::NotFound => return Err(e),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Forgets devices in a registers dataset, when the reader asks (spec §6.6):
+/// the records only they held that win move into this device's own file, then
+/// their files go, so the merge stays the same. Returns the records that moved:
+/// the app writes its own file whole, so it keeps them too.
+pub fn forget_registers(store: &dyn Store, layout: &Layout, device: &str, format: &dyn Format<Register>, gone: &[String]) -> Result<Vec<Register>, StoreError> {
+    let files = per_file(store, layout, format)?;
+    let (forgotten, kept) = split_gone(&files, layout, gone);
+    let rest = merge_registers(kept.into_iter().cloned());
+    let moving = merge_registers(forgotten.iter().flat_map(|(_, records)| records.iter().cloned()));
+    let moving: Vec<Register> = moving.into_values().filter(|r| rest.get(&r.key).is_none_or(|have| r.beats(have))).collect();
+    if !moving.is_empty() {
+        let mut mine = own_records(store, layout, device, format)?;
+        mine.retain(|m| !moving.iter().any(|r| r.key == m.key));
+        mine.extend(moving.iter().cloned());
+        write_own(store, layout, device, format, &mine)?;
+    }
+    drop_files(store, &forgotten)?;
+    Ok(moving)
+}
+
+/// Forgets devices in a set, when the reader asks (spec §6.6): the records
+/// only they held that win move into this device's own file, then their
+/// files go, so the set stays the same.
+pub fn forget_members(store: &dyn Store, layout: &Layout, device: &str, format: &dyn Format<Member>, gone: &[String]) -> Result<(), StoreError> {
+    let files = per_file(store, layout, format)?;
+    let (forgotten, kept) = split_gone(&files, layout, gone);
+    let rest = merge_members(kept.into_iter().cloned());
+    let moving = merge_members(forgotten.iter().flat_map(|(_, records)| records.iter().cloned()));
+    let moving: Vec<Member> = moving.into_values().filter(|r| rest.get(&r.key).is_none_or(|have| r.event_time() > have.event_time())).collect();
+    if !moving.is_empty() {
+        let mut mine = own_members(store, layout, device, format)?;
+        mine.retain(|m| !moving.iter().any(|r| r.key == m.key));
+        mine.extend(moving);
+        write_own(store, layout, device, format, &mine)?;
+    }
+    drop_files(store, &forgotten)
+}
+
+/// Forgets, in this device's own file, the elements whose latest event is a
+/// removal older than `KEEP_MS` (spec §6.6): their addings at once, the removal
+/// itself once no other device's file still adds the element (or it would
+/// come back). True when the file changed.
+pub fn tidy_removals(store: &dyn Store, layout: &Layout, device: &str, format: &dyn Format<Member>, now: u64) -> Result<bool, StoreError> {
+    let files = per_file(store, layout, format)?;
+    // A broken own file stops here: it is never written over.
+    let mut mine = own_members(store, layout, device, format)?;
+    let before = mine.len();
+    let merged = merge_members(files.iter().flat_map(|(_, records)| records.iter().cloned()));
+    let own = layout.own(device);
+    let still_added = |key: &str| files.iter().filter(|(name, _)| *name != own).any(|(_, records)| records.iter().any(|r| r.key == key && r.present()));
+    mine.retain(|m| {
+        let Some(latest) = merged.get(&m.key) else { return true };
+        let old_removal = !latest.present() && latest.event_time().saturating_add(KEEP_MS) < now;
+        !old_removal || (!m.present() && still_added(&m.key))
+    });
+    if mine.len() == before {
+        return Ok(false);
+    }
+    write_own(store, layout, device, format, &mine)?;
+    Ok(true)
 }
 
 /// Records a member in this device's own file: read, replaced by key, written.
@@ -290,6 +434,77 @@ mod tests {
         write_own(&store, &layout, "pc", &Json, &[register("a", 100, "pc")]).unwrap();
         store.put("positions-huge.json", &vec![b' '; MAX_RECORDS_BYTES as usize + 1], Precondition::None).unwrap();
         assert_eq!(registers(&store, &layout, &Json).unwrap().unwrap().len(), 1);
+    }
+
+    const DAY: u64 = 24 * 60 * 60 * 1000;
+
+    #[test]
+    fn each_other_device_says_when_it_last_wrote() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Folder::new(dir.path()).unwrap();
+        let layout = Layout::of("books");
+        record_member(&store, &layout, "pc", &Json, member("x", 300 * DAY, None, "pc")).unwrap();
+        record_member(&store, &layout, "old", &Json, member("y", 10 * DAY, Some(20 * DAY), "old")).unwrap();
+        let written = last_written::<Member>(&store, &layout, "pc", &Json).unwrap();
+        assert_eq!(written, HashMap::from([("old".to_string(), 20 * DAY)]), "this device is not listed; a removal counts");
+        assert_eq!(layout.device_of("books-old.json"), Some("old"));
+        assert_eq!(layout.device_of("books-.json"), None);
+    }
+
+    #[test]
+    fn a_forgotten_device_s_registers_move_here_and_its_file_goes() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Folder::new(dir.path()).unwrap();
+        let layout = Layout::of("positions");
+        write_own(&store, &layout, "pc", &Json, &[register("a", 300 * DAY, "pc"), register("b", 10 * DAY, "old")]).unwrap();
+        // "a" is beaten here and "b" is the same; "c" only the old device has.
+        write_own(&store, &layout, "old", &Json, &[register("a", 5 * DAY, "old"), register("b", 10 * DAY, "old"), register("c", 20 * DAY, "old")]).unwrap();
+        write_own(&store, &layout, "phone", &Json, &[register("d", 390 * DAY, "phone")]).unwrap();
+        let merged = registers(&store, &layout, &Json).unwrap();
+        let moved = forget_registers(&store, &layout, "pc", &Json, &["old".to_string()]).unwrap();
+        assert_eq!(moved, [register("c", 20 * DAY, "old")]);
+        assert!(store.get("positions-old.json").is_err());
+        assert!(store.get("positions-phone.json").is_ok());
+        assert_eq!(registers(&store, &layout, &Json).unwrap(), merged, "the merge stays the same");
+    }
+
+    #[test]
+    fn a_forgotten_device_s_members_move_here_and_its_file_goes() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Folder::new(dir.path()).unwrap();
+        let layout = Layout::of("books");
+        record_member(&store, &layout, "pc", &Json, member("x", 300 * DAY, None, "pc")).unwrap();
+        // The old device held the only record of "y", and a stale adding of "x".
+        write_own(&store, &layout, "old", &Json, &[member("y", 10 * DAY, None, "old"), member("x", 5 * DAY, None, "old")]).unwrap();
+        let merged = members(&store, &layout, &Json).unwrap();
+        forget_members(&store, &layout, "pc", &Json, &["old".to_string()]).unwrap();
+        assert!(store.get("books-old.json").is_err());
+        assert_eq!(members(&store, &layout, &Json).unwrap(), merged, "the set stays the same");
+        assert_eq!(own_members(&store, &layout, "pc", &Json).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn an_old_removal_goes_only_once_no_device_still_adds_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Folder::new(dir.path()).unwrap();
+        let layout = Layout::of("books");
+        let now = 400 * DAY;
+        // The phone removed "x" long ago; the PC still has its old adding.
+        record_member(&store, &layout, "phone", &Json, member("x", 10 * DAY, Some(20 * DAY), "phone")).unwrap();
+        record_member(&store, &layout, "phone", &Json, member("fresh", 390 * DAY, None, "phone")).unwrap();
+        record_member(&store, &layout, "pc", &Json, member("x", 10 * DAY, None, "pc")).unwrap();
+        record_member(&store, &layout, "pc", &Json, member("new", 395 * DAY, None, "pc")).unwrap();
+        // The phone keeps its removal while the PC still adds "x".
+        assert!(!tidy_removals(&store, &layout, "phone", &Json, now).unwrap());
+        // The PC forgets its stale adding; then the phone can forget the removal.
+        assert!(tidy_removals(&store, &layout, "pc", &Json, now).unwrap());
+        assert!(tidy_removals(&store, &layout, "phone", &Json, now).unwrap());
+        let merged = members(&store, &layout, &Json).unwrap().unwrap();
+        assert!(!merged.contains_key("x"), "forgotten everywhere, and not back");
+        assert!(merged["fresh"].present() && merged["new"].present());
+        // A removal newer than KEEP_MS stays.
+        record_member(&store, &layout, "phone", &Json, member("y", 300 * DAY, Some(380 * DAY), "phone")).unwrap();
+        assert!(!tidy_removals(&store, &layout, "phone", &Json, now).unwrap());
     }
 
     #[test]
