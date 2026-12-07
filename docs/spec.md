@@ -297,12 +297,23 @@ For data that is one file with a format-defined merge (KDBX).
 
   `Changed` on the upload starts again from the decision. A remote file `verify` refuses is never
   downloaded again until its revision changes, and is never overwritten.
-- **Hooks:** `read_local()`, `local_changed_since(mark)`, `verify(bytes) -> Result`, `merge(local, remote) ->
-  Merge`, where `Merge` is `Done(bytes, report)` or **`Defer`** (the app cannot merge now — PswManager while
-  the database is locked: the job waits until the app calls `changed` or `sync_now`). Uploading the local
-  file when nothing needs merging does not need the app (PswManager's lock and quit).
+- **Hooks** (`trait FileHooks`): `read_local() -> Local { bytes, mark }`, `local_changed_since(mark)`,
+  `verify(bytes) -> Result`, `merge(local, remote) -> Merge`, where `Merge` is `Done(bytes, report)` or
+  **`Defer`** (the app cannot merge now — PswManager while the database is locked: the job waits until the
+  app calls `changed` or `sync_now`), and `replace_local(bytes) -> mark`, which saves a verified download or
+  a merge. A mark is the app's string for a version of its local file (a hash, a time, a counter). Uploading
+  the local file when nothing needs merging does not call `merge` (PswManager's lock and quit).
 - **Linking** an existing remote file to a local one that differs is the app's question (Merge / use remote /
-  keep local); SyncKit gives the three actions.
+  keep local); SyncKit gives the three actions. A first pass links by itself when there is no remote file
+  (it uploads, `IfAbsent`) or both are equal; otherwise it reports `Differs`. A linked file the store no
+  longer has is reported as `Missing`, the same question.
+- **Shape.** `sync_file(store, path, &mut state, hooks) -> Synced` runs one pass (`Nothing`, `Uploaded`,
+  `Downloaded`, `Merged(report)`, `Deferred`, `Differs`, `Missing`); `link_file(…, Link)` answers the
+  question. A pass starts again from its decision on `Changed`, up to 5 times. A refused remote file fails
+  as `Data`. The app calls them from its `run(job)`, with the `FileState` the engine keeps per dataset and
+  store in `synckit.json` (`engine.file_state(dataset, store)`, `engine.keep_file_state(…)` after the call,
+  whatever it returned; an empty state forgets it). A store without conditional writes (the clouds, for
+  now) answers `Unsupported`.
 
 ### 6.2 Class B — registers by key, newest wins
 
@@ -426,6 +437,10 @@ engine.store_state("webdav");
 engine.run_now(|job| job.action == Action::Push);      // the last window closing: push what is owed now
 engine.stop();
 
+let mut state = engine.file_state("vault", "webdav");  // class A, in the app's run(job)
+let synced = sync_file(&store, "db.kdbx", &mut state, &hooks);
+engine.keep_file_state("vault", "webdav", state)?;
+
 let cloud = Dropbox::new(platform, setup);             // a store; WebDav::new(&config)?, Folder::new(path)?
 let login = cloud.login().begin()?;                    // open login.url in the browser
 cloud.login().finish(login)?;                          // waits on the loopback address, keeps the login
@@ -483,10 +498,9 @@ Built so far: the fake store is `src/fake.rs` (a fault answers the next call of 
 right after a listing), and the classes' matrix runs against it (`classes::matrix`), with the engine's
 offline-and-back case. The property tests draw records from fixed seeds, so a failure names the seed that
 shows it. CI is `.github/workflows/ci.yml`, on every pull request against `main` and every push to it;
-`cargo clippy` fails on a warning. Not built yet: the compatibility fixtures (they come with each app's
-move to SyncKit), and the matrix's cases that only class A meets (with class A): another device's write
-between decision and upload, and a weak tag right after a write (classes B and C write their own files
-without a condition, so neither reaches them).
+`cargo clippy` fails on a warning. Class A's tests (`file::tests`) meet the matrix's cases only it reaches:
+another device's write between decision and upload, and a weak tag right after a write. Not built yet: the
+compatibility fixtures (they come with each app's move to SyncKit).
 
 ## 10. Adoption
 

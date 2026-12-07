@@ -1,11 +1,13 @@
 //! SyncKit: synchronisation between one person's devices, as an add-on for an
 //! app (see docs/spec.md). This version gives the stores: a WebDAV server, a
 //! folder, and the clouds (Dropbox, Google Drive, OneDrive) with their
-//! sign-in, behind one interface and one kind of error.
+//! sign-in, behind one interface and one kind of error; the engine; and the
+//! data classes A–D.
 
 mod classes;
 mod engine;
 mod error;
+mod file;
 mod platform;
 mod secret;
 mod store;
@@ -40,6 +42,7 @@ pub use classes::{
 };
 pub use engine::{now_ms, Action, Dataset, Engine, Event, Handler, Job, Pending, StoreState, MAX_ATTEMPTS, STATE_FILE};
 pub use error::{Kind, StoreError};
+pub use file::{link_file, sync_file, FileHooks, FileState, Link, Local, Merge, Synced};
 pub use platform::{Network, Platform};
 pub use secret::Secret;
 pub use store::{sha256_hex, Caps, MAX_LISTING, Conditional, Entry, Precondition, Quota, Revision, Store};

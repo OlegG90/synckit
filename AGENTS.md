@@ -20,7 +20,7 @@ a cargo feature per store (spec §3); `spikes/` holds the probes the spec relies
 | `src/store.rs`, `error.rs` | The `Store` interface and its one error type |
 | `src/webdav.rs`, `folder.rs`, `dal.rs` | WebDAV and a folder, over OpenDAL |
 | `src/cloud.rs`, `dropbox.rs`, `gdrive.rs`, `onedrive.rs`, `oauth.rs`, `http.rs` | The clouds and their sign-in |
-| `src/engine.rs`, `classes.rs` | The background engine and the data classes' files and merge rules |
+| `src/engine.rs`, `classes.rs`, `file.rs` | The background engine; the data classes' files and merge rules (B, C, D in `classes.rs`, A in `file.rs`) |
 | `src/platform.rs`, `runtime.rs`, `secret.rs` | What the app gives (credentials, network, browser), the async runtime, secrets |
 | `src/fake.rs` | A store in memory with faults on demand, for tests |
 | `.github/workflows/ci.yml` | CI: Windows x64 and ARM64 tests, clippy, an Android build, `cargo audit` |

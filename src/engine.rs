@@ -7,6 +7,7 @@
 //! not a file store (Book Reader's KOSync) takes part like any other.
 
 use crate::error::{Kind, StoreError};
+use crate::file::FileState;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -198,6 +199,19 @@ struct StateFile {
     /// certificate), so a restart doesn't spend their jobs' tries again.
     #[serde(default, skip_serializing_if = "HashMap::is_empty", deserialize_with = "lenient_blocked")]
     blocked: HashMap<String, StoreState>,
+    /// What class A remembers of each dataset's file, by dataset and store
+    /// (spec §6.1).
+    #[serde(default, skip_serializing_if = "HashMap::is_empty", deserialize_with = "lenient_files")]
+    files: HashMap<String, HashMap<String, FileState>>,
+}
+
+/// Reads class A's files, passing over an entry this version does not know.
+fn lenient_files<'de, D: serde::Deserializer<'de>>(d: D) -> Result<HashMap<String, HashMap<String, FileState>>, D::Error> {
+    let datasets: HashMap<String, HashMap<String, Value>> = HashMap::deserialize(d)?;
+    Ok(datasets
+        .into_iter()
+        .map(|(dataset, stores)| (dataset, stores.into_iter().filter_map(|(store, e)| Some((store, serde_json::from_value(e).ok()?))).collect()))
+        .collect())
 }
 
 /// Reads the blocked stores, passing over a state this version does not know.
@@ -483,6 +497,30 @@ impl Engine {
     /// A store's state.
     pub fn store_state(&self, store: &str) -> StoreState {
         self.0.stores.lock().unwrap().get(store).cloned().unwrap_or(StoreState::Unknown)
+    }
+
+    /// What class A remembers of a dataset's file and a store (spec §6.1);
+    /// empty for a file not linked there.
+    pub fn file_state(&self, dataset: &str, store: &str) -> FileState {
+        self.0.state.lock().unwrap().files.get(dataset).and_then(|stores| stores.get(store)).cloned().unwrap_or_default()
+    }
+
+    /// Keeps what class A remembers of a dataset's file and a store, after
+    /// `sync_file` or `link_file`, and saves it at once. An empty state forgets
+    /// it (a store disconnected, a file unlinked). An error means
+    /// `synckit.json` could not be written: the state holds in memory, but the
+    /// next start decides as if the last sync had not happened, which a merge
+    /// puts right.
+    pub fn keep_file_state(&self, dataset: &str, store: &str, file: FileState) -> io::Result<()> {
+        let mut state = self.0.state.lock().unwrap();
+        let stores = state.files.entry(dataset.to_string()).or_default();
+        if file == FileState::default() {
+            stores.remove(store);
+        } else {
+            stores.insert(store.to_string(), file);
+        }
+        state.files.retain(|_, stores| !stores.is_empty());
+        save(&self.0.path, &state)
     }
 
     /// Looks at the outbox now (the app came to the front, the network came back).
@@ -810,6 +848,34 @@ mod tests {
         let again = Engine::open(dir.path(), None, datasets(), script).unwrap();
         assert_eq!(again.device_id(), id);
         assert_eq!(again.outbox().len(), 2, "one push per store");
+    }
+
+    #[test]
+    fn what_class_a_remembers_survives_a_restart_and_can_be_forgotten() {
+        use crate::store::Revision;
+        let dir = tempfile::tempdir().unwrap();
+        let script = Script::new(|_| Ok(()));
+        let first = Engine::open(dir.path(), Some("pc"), datasets(), script.clone()).unwrap();
+        assert_eq!(first.file_state("vault", "webdav"), FileState::default());
+        let file = FileState { revision: Some(Revision::Strong("\"1\"".into())), mark: Some("m".into()), refused: None };
+        first.keep_file_state("vault", "webdav", file.clone()).unwrap();
+        first.keep_file_state("vault", "folder", file.clone()).unwrap();
+        let again = Engine::open(dir.path(), None, datasets(), script.clone()).unwrap();
+        assert_eq!(again.file_state("vault", "webdav"), file);
+        assert_eq!(again.file_state("vault", "dropbox"), FileState::default());
+        again.keep_file_state("vault", "webdav", FileState::default()).unwrap();
+        again.keep_file_state("vault", "folder", FileState::default()).unwrap();
+        let saved: Value = serde_json::from_slice(&std::fs::read(dir.path().join(STATE_FILE)).unwrap()).unwrap();
+        assert_eq!(saved.get("files"), None, "nothing left of it");
+        // A file this version cannot read is passed over; the rest of the state stays.
+        let mut saved = saved;
+        saved["files"] = serde_json::json!({ "vault": { "webdav": { "revision": { "later": 1 } }, "folder": { "mark": "m" } } });
+        saved["outbox"] = serde_json::json!([{ "job": { "dataset": "positions", "action": "push" }, "attempts": 0, "notBefore": 0 }]);
+        std::fs::write(dir.path().join(STATE_FILE), serde_json::to_vec(&saved).unwrap()).unwrap();
+        let third = Engine::open(dir.path(), None, datasets(), script).unwrap();
+        assert_eq!(third.file_state("vault", "webdav"), FileState::default());
+        assert_eq!(third.file_state("vault", "folder").mark.as_deref(), Some("m"));
+        assert_eq!(third.outbox().len(), 1);
     }
 
     #[test]
