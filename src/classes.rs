@@ -525,7 +525,7 @@ mod matrix {
     use crate::fake::{FakeStore, Op};
     use rand::rngs::StdRng;
     use rand::seq::SliceRandom;
-    use rand::{Rng, SeedableRng};
+    use rand::{RngExt, SeedableRng};
     use serde_json::json;
     use std::collections::HashSet;
 

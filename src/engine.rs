@@ -219,7 +219,7 @@ pub fn now_ms() -> u64 {
 
 /// A new device id: 128 random bits, hex.
 fn new_device_id() -> String {
-    use rand::Rng;
+    use rand::RngExt;
     let bits: u128 = rand::rng().random();
     format!("{bits:032x}")
 }
