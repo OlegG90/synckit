@@ -107,14 +107,15 @@ impl Provider {
         form.finish()
     }
 
-    /// Posts a token request; a 400 there means the refresh token or the code
-    /// was turned down (`invalid_grant`), so it counts as a sign-in to redo.
+    /// Posts a token request; a 400, 401 or 403 there means the refresh token,
+    /// the code or the app's client was turned down (`invalid_grant`,
+    /// `invalid_client`), so it counts as a sign-in to redo.
     fn post(&self, form: &str) -> Result<Vec<u8>, StoreError> {
         let reply = http::send("POST", self.token_url, &[("Content-Type", "application/x-www-form-urlencoded")], form.as_bytes())?;
         let what = format!("{} login", self.label);
         match reply.status {
             200 => Ok(reply.body),
-            400 => Err(StoreError { kind: Kind::SignIn, ..http::from_reply(&what, &reply) }),
+            400 | 401 | 403 => Err(http::failed(Kind::SignIn, &what, &reply)),
             _ => Err(http::from_reply(&what, &reply)),
         }
     }

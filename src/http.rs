@@ -140,8 +140,13 @@ pub fn from_reply(what: &str, reply: &Reply) -> StoreError {
         507 => Kind::Full,
         status => Kind::Http { status },
     };
-    let why = if kind == Kind::Forbidden { crate::error::FORBIDDEN } else { "" };
-    StoreError::new(kind, format!("{what} failed ({}): {why}{}", reply.status, said.trim()))
+    failed(kind, what, reply)
+}
+
+/// An answer that is not a success as a failure of `kind`: "<what> failed
+/// (status): <what the server said>".
+pub(crate) fn failed(kind: Kind, what: &str, reply: &Reply) -> StoreError {
+    StoreError::new(kind, format!("{what} failed ({}): {}{}", reply.status, kind.preface(), String::from_utf8_lossy(&reply.body).trim()))
 }
 
 /// Why a request got no answer, sorted and said in plain words.

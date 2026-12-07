@@ -38,8 +38,7 @@ pub(crate) fn error(e: opendal::Error, label: &str, what: &str, denied: Kind) ->
         _ if e.is_temporary() => Kind::Offline,
         _ => Kind::Http { status: 0 },
     };
-    let why = if kind == Kind::Forbidden { crate::error::FORBIDDEN } else { "" };
-    StoreError::new(kind, format!("{label} {what} failed: {why}{said}"))
+    StoreError::new(kind, format!("{label} {what} failed: {}{said}", kind.preface()))
 }
 
 #[cfg(test)]

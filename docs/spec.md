@@ -231,10 +231,13 @@ more pass.
   `Full` 30 min without counting; `Busy` short steps first (§4.3).
 - After **12** failed tries a job is dropped until the same work is queued again; the store's status keeps
   the last failure. An `Unsupported` job is dropped at once.
-- A 401 is `SignIn`, and so is a 403 that names missing OAuth scopes, since signing in again asks for them. Any other
-  403 is `Forbidden`: it is about a path, not the login (some servers answer it for a locked file), so it
-  does not stop the store, the clouds keep their access token, and the store's status is `Error` until a
-  job succeeds, which happens by itself once the server's permissions change.
+- A 401 is `SignIn`, and so is a 403 that names missing OAuth scopes, since signing in again asks for them,
+  and any refusal from a cloud's token endpoint. A 403 that says the store is full is `Full`, one that says
+  to slow down `RateLimited`, and any other 403 is `Forbidden`: it is about a path, not the login (some
+  servers answer it for a locked file), so it does not stop the store, the clouds keep their access token,
+  and the store's status is `Error` until a job succeeds once the server's permissions change (on a later
+  try, or when the same work is queued again after the tries ran out). It has no state of its own: the
+  message says the login may not do this here.
 - `SignIn` and `Certificate` stop every job for that store until the person acts (the app calls `unblock`
   when the store is connected again, or `sync_now`); the jobs stay. The stop takes effect within the round
   (the store's next job is not tried) and is kept in `synckit.json`, so a restart does not spend the jobs'

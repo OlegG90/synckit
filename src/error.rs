@@ -36,8 +36,17 @@ pub enum Kind {
     Unsupported,
 }
 
-/// What a `Forbidden` failure's message says first, before the store's words.
-pub(crate) const FORBIDDEN: &str = "the login is accepted, but it may not do this here. ";
+impl Kind {
+    /// What a failure of this kind says first, before the store's own words:
+    /// the store's words alone would not tell a refused permission from a
+    /// refused login.
+    pub(crate) fn preface(self) -> &'static str {
+        match self {
+            Kind::Forbidden => "the login is accepted, but it may not do this here. ",
+            _ => "",
+        }
+    }
+}
 
 /// A store failure: its kind and the sentence shown for it.
 #[derive(Debug, Clone, PartialEq, Eq)]
