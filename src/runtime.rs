@@ -14,7 +14,13 @@ use tokio::runtime::Runtime;
 fn runtime() -> &'static Runtime {
     static RUNTIME: OnceLock<Runtime> = OnceLock::new();
     RUNTIME.get_or_init(|| {
-        install_tls();
+        // OpenDAL's HTTP transport leaves its TLS provider to the caller: ring,
+        // the apps' TLS. An app that installed a provider already keeps its own.
+        #[cfg(feature = "webdav")]
+        {
+            let _ = crate::http::ring_provider().install_default();
+            opendal_http_transport_reqwest::install_default();
+        }
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .thread_name("synckit")
@@ -22,18 +28,6 @@ fn runtime() -> &'static Runtime {
             .build()
             .expect("SyncKit's runtime")
     })
-}
-
-/// Installs rustls on ring (the apps' TLS) and OpenDAL's HTTP transport, which
-/// the provider-less transport feature leaves to the caller. An app that
-/// installed a provider already keeps its own.
-// ring's provider is deprecated for lacking post-quantum key exchange; the
-// apps' TLS is ring, so SyncKit keeps to it until they move together.
-#[allow(deprecated)]
-fn install_tls() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
-    #[cfg(feature = "webdav")]
-    opendal_http_transport_reqwest::install_default();
 }
 
 /// The longest a call may take in all, a last guard behind the stores' own
