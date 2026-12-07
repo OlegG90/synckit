@@ -348,10 +348,12 @@ mod tests {
         let store = store(&address);
         let first = store.put("db.kdbx", b"one", Precondition::IfAbsent).unwrap();
         assert_eq!(store.put("db.kdbx", b"again", Precondition::IfAbsent).unwrap_err().kind, Kind::Changed);
-        let second = store.put("db.kdbx", b"two", Precondition::IfMatch(first.clone())).unwrap();
+        // Each write a different size: on Windows the test server's tag is the
+        // size and the time written, and two writes can land in one tick.
+        let second = store.put("db.kdbx", b"second", Precondition::IfMatch(first.clone())).unwrap();
         assert_ne!(first, second);
         assert_eq!(store.put("db.kdbx", b"three", Precondition::IfMatch(first.clone())).unwrap_err().kind, Kind::Changed);
-        let by_content = store.put("db.kdbx", b"three", Precondition::IfMatch(Revision::of_content(b"two"))).unwrap();
+        let by_content = store.put("db.kdbx", b"three", Precondition::IfMatch(Revision::of_content(b"second"))).unwrap();
         assert_eq!(store.delete("db.kdbx", Precondition::IfMatch(second)).unwrap_err().kind, Kind::Changed);
         store.delete("db.kdbx", Precondition::IfMatch(by_content)).unwrap();
     }
