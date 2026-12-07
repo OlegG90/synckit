@@ -100,6 +100,7 @@ jobs:
             repository: OlegG90/book-reader
             crate: src-tauri
             features: sync
+          # An app joins in the PR that adds it to docs/consumers.md.
           # PswManager joins at adoption step 3, once it depends on SyncKit:
           # - name: PswManager
           #   repository: OlegG90/pswmanager
@@ -122,21 +123,18 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: app/${{ matrix.crate }}
-      # Cargo's --config takes the patch without editing the app's Cargo.toml;
-      # TOML wants forward slashes in the path. A patch whose URL differs from
-      # the app's dependency is ignored, and the app would build against its
-      # tag, so check that the app now takes SyncKit from this checkout.
+      # The patch goes into the app's own Cargo config, so its Cargo.toml stays
+      # as it is (a TOML literal string keeps the backslashes). A patch whose URL
+      # differs from the app's dependency is ignored and the app would build
+      # against its tag, so check that it now takes SyncKit from this checkout.
       - name: Point the app at this SyncKit
         working-directory: app/${{ matrix.crate }}
         run: |
-          $synckit = "$env:GITHUB_WORKSPACE/synckit" -replace '\\', '/'
-          $patch = "patch.`"https://github.com/OlegG90/synckit`".synckit.path=`"$synckit`""
-          $source = cargo tree -i synckit --depth 0 --features "${{ matrix.features }}" --config $patch
-          if ($source -match 'github\.com') { throw "The patch is not used: $source" }
-          "CARGO_PATCH=$patch" >> $env:GITHUB_ENV
-      - name: Build
-        working-directory: app/${{ matrix.crate }}
-        run: cargo test --no-run --features "${{ matrix.features }}" --config $env:CARGO_PATCH
+          $synckit = Join-Path $env:GITHUB_WORKSPACE synckit
+          New-Item -ItemType Directory -Force .cargo | Out-Null
+          Add-Content .cargo/config.toml "`n[patch.`"https://github.com/OlegG90/synckit`"]`nsynckit = { path = '$synckit' }"
+          $source = cargo tree -i synckit --depth 0 --features "${{ matrix.features }}"
+          if ($source -notlike "*($synckit)") { throw "The patch is not used: $source" }
       - name: Test
         working-directory: app/${{ matrix.crate }}
-        run: cargo test --features "${{ matrix.features }}" --config $env:CARGO_PATCH
+        run: cargo test --features "${{ matrix.features }}"

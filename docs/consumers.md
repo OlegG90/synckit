@@ -2,10 +2,8 @@
 
 Every change to SyncKit is weighed against each app below, not only the app that asked for it. Keep this
 list current: an app that moves to a new tag, takes a new feature or starts using another part of the API
-updates its row in the same PR that does it here, or in a follow-up PR right after.
-
-CI builds and tests each app that depends on SyncKit at its `main` against every PR (the *App* jobs in
-`.github/workflows/ci.yml`). An app joins that matrix in the PR that adds it here.
+updates its row in the same PR that does it here, or in a follow-up PR right after. CI builds and tests each app
+that depends on SyncKit against every PR (the *App* jobs in `.github/workflows/ci.yml`).
 
 | App | Repository | Tag | Features | Adoption step (spec §10) |
 |---|---|---|---|---|
