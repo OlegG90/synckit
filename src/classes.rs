@@ -173,15 +173,7 @@ fn all<R>(store: &dyn Store, layout: &Layout, format: &dyn Format<R>) -> Result<
 /// Every device's registers merged: per key, the newest record (spec §6.2).
 /// `None` when no device ever wrote one.
 pub fn registers(store: &dyn Store, layout: &Layout, format: &dyn Format<Register>) -> Result<Option<HashMap<String, Register>>, StoreError> {
-    Ok(all(store, layout, format)?.map(|records| {
-        let mut merged: HashMap<String, Register> = HashMap::new();
-        for record in records {
-            if merged.get(&record.key).is_none_or(|have| record.beats(have)) {
-                merged.insert(record.key.clone(), record);
-            }
-        }
-        merged
-    }))
+    Ok(all(store, layout, format)?.map(|records| newest(records, |r| &r.key, Register::beats)))
 }
 
 /// Every device's members merged: per key, the record of the latest event, so
@@ -189,15 +181,18 @@ pub fn registers(store: &dyn Store, layout: &Layout, format: &dyn Format<Registe
 /// removal (spec §6.3). Removed elements stay in the map, `present()` false.
 /// `None` when no device ever wrote one.
 pub fn members(store: &dyn Store, layout: &Layout, format: &dyn Format<Member>) -> Result<Option<HashMap<String, Member>>, StoreError> {
-    Ok(all(store, layout, format)?.map(|records| {
-        let mut merged: HashMap<String, Member> = HashMap::new();
-        for record in records {
-            if merged.get(&record.key).is_none_or(|have| record.beats(have)) {
-                merged.insert(record.key.clone(), record);
-            }
+    Ok(all(store, layout, format)?.map(|records| newest(records, |r| &r.key, Member::beats)))
+}
+
+/// Per key, the record that beats every other of its key.
+fn newest<R>(records: Vec<R>, key: fn(&R) -> &String, beats: fn(&R, &R) -> bool) -> HashMap<String, R> {
+    let mut merged: HashMap<String, R> = HashMap::new();
+    for record in records {
+        if merged.get(key(&record)).is_none_or(|have| beats(&record, have)) {
+            merged.insert(key(&record).clone(), record);
         }
-        merged
-    }))
+    }
+    merged
 }
 
 /// Writes this device's own file. Only this device writes it, so nothing
@@ -240,16 +235,9 @@ pub fn download_blob(store: &dyn Store, name: &str, verify: impl Fn(&[u8]) -> bo
 
 #[cfg(all(test, feature = "folder"))]
 mod tests {
+    use super::matrix::{member, register};
     use super::*;
     use crate::Folder;
-
-    fn register(key: &str, time: u64, device: &str) -> Register {
-        Register { key: key.into(), value: serde_json::json!(time), time, device: device.into() }
-    }
-
-    fn member(key: &str, added: u64, removed: Option<u64>, device: &str) -> Member {
-        Member { key: key.into(), added, removed, device: device.into(), data: Value::Null }
-    }
 
     #[test]
     fn every_device_writes_its_own_file_and_the_newest_wins() {
@@ -329,11 +317,11 @@ mod matrix {
     const DEVICES: [&str; 3] = ["pc", "phone", "tablet"];
     const KEYS: [&str; 4] = ["a", "b", "c", "d"];
 
-    fn register(key: &str, time: u64, device: &str) -> Register {
+    pub(super) fn register(key: &str, time: u64, device: &str) -> Register {
         Register { key: key.into(), value: json!(format!("{key}@{time} from {device}")), time, device: device.into() }
     }
 
-    fn member(key: &str, added: u64, removed: Option<u64>, device: &str) -> Member {
+    pub(super) fn member(key: &str, added: u64, removed: Option<u64>, device: &str) -> Member {
         Member { key: key.into(), added, removed, device: device.into(), data: Value::Null }
     }
 
@@ -454,6 +442,7 @@ mod matrix {
         store
     }
 
+    /// A layout with a legacy file, so the records spread over it too.
     fn layout() -> Layout {
         Layout { prefix: "set-".into(), suffix: ".json".into(), legacy: Some("legacy.json".into()) }
     }

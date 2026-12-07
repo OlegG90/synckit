@@ -681,6 +681,9 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::classes::{registers, write_own, Json, Layout, Register};
+    use crate::fake::{FakeStore, Op};
+    use std::sync::PoisonError;
 
     fn push(store: &str, key: &str) -> Job {
         Job::new("positions", Action::Push).key(key).store(store)
@@ -707,7 +710,8 @@ mod tests {
     impl Handler for Script {
         fn run(&self, job: &Job) -> Result<(), StoreError> {
             self.ran.lock().unwrap().push(job.clone());
-            (self.answer.lock().unwrap())(job)
+            // A job that panics poisons the lock; the next job still gets an answer.
+            (self.answer.lock().unwrap_or_else(PoisonError::into_inner))(job)
         }
         fn stores(&self, _dataset: &str) -> Vec<String> {
             vec!["dropbox".into(), "kosync".into()]
@@ -1054,8 +1058,7 @@ mod tests {
             _ => Ok(()),
         });
         let engine = engine(dir.path(), script.clone());
-        // The dropbox job first: the panic poisons the script's own lock.
-        engine.queue([push("dropbox", "b"), push("kosync", "a")]).unwrap();
+        engine.queue([push("kosync", "a"), push("dropbox", "b")]).unwrap();
         engine.round(now_ms(), |_| true);
         let left = engine.outbox();
         assert_eq!((left.len(), left[0].job.store.as_deref(), left[0].attempts), (1, Some("kosync"), 1));
@@ -1125,13 +1128,13 @@ mod tests {
 
     /// A handler that writes positions to a store as class B records.
     struct Positions {
-        store: crate::fake::FakeStore,
+        store: FakeStore,
     }
 
     impl Handler for Positions {
         fn run(&self, job: &Job) -> Result<(), StoreError> {
-            let record = crate::classes::Register { key: job.key.clone().unwrap(), value: job.payload.clone(), time: 1, device: "pc".into() };
-            crate::classes::write_own(&self.store, &crate::classes::Layout::of(&job.dataset), "pc", &crate::classes::Json, &[record])
+            let record = Register { key: job.key.clone().unwrap(), value: job.payload.clone(), time: 1, device: "pc".into() };
+            write_own(&self.store, &Layout::of(&job.dataset), "pc", &Json, &[record])
         }
         fn stores(&self, _dataset: &str) -> Vec<String> {
             vec!["fake".into()]
@@ -1140,7 +1143,6 @@ mod tests {
 
     #[test]
     fn a_store_offline_and_back_gets_the_change_it_missed() {
-        use crate::fake::{FakeStore, Op};
         let dir = tempfile::tempdir().unwrap();
         let handler = Arc::new(Positions { store: FakeStore::new() });
         let engine = Engine::open(dir.path(), Some("pc"), datasets(), handler.clone()).unwrap();
@@ -1153,7 +1155,7 @@ mod tests {
         engine.sync_now();
         engine.round(now_ms(), |_| true);
         assert!(engine.outbox().is_empty());
-        let merged = crate::classes::registers(&handler.store, &crate::classes::Layout::of("positions"), &crate::classes::Json).unwrap().unwrap();
+        let merged = registers(&handler.store, &Layout::of("positions"), &Json).unwrap().unwrap();
         assert_eq!(merged["fp"].value, serde_json::json!({ "cfi": "a" }));
     }
 }
