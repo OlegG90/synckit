@@ -89,6 +89,14 @@ impl Member {
     pub fn event_time(&self) -> u64 {
         self.removed.map_or(self.added, |removed| removed.max(self.added))
     }
+
+    /// Whether this record wins over `other`: a later event; at the same
+    /// time a removal, since an element is in the set only when added after
+    /// its last removal; then the greater device id, so any order of the
+    /// same records merges alike.
+    pub fn beats(&self, other: &Member) -> bool {
+        (self.event_time(), !self.present(), &self.device) > (other.event_time(), !other.present(), &other.device)
+    }
 }
 
 /// How a dataset's file is written: SyncKit's JSON, or the app's own shape
@@ -184,7 +192,7 @@ pub fn members(store: &dyn Store, layout: &Layout, format: &dyn Format<Member>) 
     Ok(all(store, layout, format)?.map(|records| {
         let mut merged: HashMap<String, Member> = HashMap::new();
         for record in records {
-            if merged.get(&record.key).is_none_or(|have| record.event_time() > have.event_time()) {
+            if merged.get(&record.key).is_none_or(|have| record.beats(have)) {
                 merged.insert(record.key.clone(), record);
             }
         }
@@ -303,5 +311,199 @@ mod tests {
         store.put("book-fp-a.epub", b"bytes", Precondition::None).unwrap();
         assert_eq!(download_blob(&store, "book-fp-a.epub", |b| b == b"bytes").unwrap(), b"bytes");
         assert_eq!(download_blob(&store, "book-fp-a.epub", |_| false).unwrap_err().kind, Kind::Data);
+    }
+}
+
+/// The classes against a store in memory (spec §9): the faults a real store
+/// shows, and merges of the same records in any order.
+#[cfg(test)]
+mod matrix {
+    use super::*;
+    use crate::fake::{FakeStore, Op};
+    use rand::rngs::StdRng;
+    use rand::seq::SliceRandom;
+    use rand::{Rng, SeedableRng};
+    use serde_json::json;
+    use std::collections::HashSet;
+
+    const DEVICES: [&str; 3] = ["pc", "phone", "tablet"];
+    const KEYS: [&str; 4] = ["a", "b", "c", "d"];
+
+    fn register(key: &str, time: u64, device: &str) -> Register {
+        Register { key: key.into(), value: json!(format!("{key}@{time} from {device}")), time, device: device.into() }
+    }
+
+    fn member(key: &str, added: u64, removed: Option<u64>, device: &str) -> Member {
+        Member { key: key.into(), added, removed, device: device.into(), data: Value::Null }
+    }
+
+    /// A store where the pc and the phone each wrote their positions.
+    fn two_devices() -> (FakeStore, Layout) {
+        let store = FakeStore::new();
+        let layout = Layout::of("positions");
+        write_own(&store, &layout, "pc", &Json, &[register("a", 100, "pc")]).unwrap();
+        write_own(&store, &layout, "phone", &Json, &[register("a", 200, "phone"), register("b", 50, "phone")]).unwrap();
+        (store, layout)
+    }
+
+    #[test]
+    fn a_store_that_cannot_be_read_fails_the_merge_rather_than_saying_nothing() {
+        let (store, layout) = two_devices();
+        for (op, kind) in [(Op::List, Kind::Offline), (Op::Get, Kind::Offline), (Op::Get, Kind::SignIn), (Op::List, Kind::RateLimited { after: None })] {
+            store.fail(op, kind);
+            assert_eq!(registers(&store, &layout, &Json).unwrap_err().kind, kind, "{op:?}");
+        }
+        assert_eq!(registers(&store, &layout, &Json).unwrap().unwrap().len(), 2, "back once the store answers");
+    }
+
+    #[test]
+    fn a_file_gone_after_the_listing_is_passed_over() {
+        let (store, layout) = two_devices();
+        store.vanish_after_listing("positions-phone.json");
+        let merged = registers(&store, &layout, &Json).unwrap().unwrap();
+        assert_eq!((merged.len(), merged["a"].device.as_str()), (1, "pc"));
+    }
+
+    #[test]
+    fn a_half_written_file_of_another_device_is_passed_over() {
+        let (store, layout) = two_devices();
+        let whole = Format::<Register>::render(&Json, &[register("a", 900, "tablet")]).unwrap();
+        store.plant("positions-tablet.json", &whole[..whole.len() / 2]);
+        let merged = registers(&store, &layout, &Json).unwrap().unwrap();
+        assert_eq!(merged["a"].device, "phone");
+    }
+
+    #[test]
+    fn a_half_written_own_file_is_never_written_over() {
+        let store = FakeStore::new();
+        let layout = Layout::of("books");
+        let whole = Format::<Member>::render(&Json, &[member("x", 1, None, "pc")]).unwrap();
+        store.plant("books-pc.json", &whole[..whole.len() - 3]);
+        assert_eq!(record_member(&store, &layout, "pc", &Json, member("y", 2, None, "pc")).unwrap_err().kind, Kind::Data);
+        assert!(store.writes().is_empty());
+    }
+
+    #[test]
+    fn an_own_file_that_cannot_be_read_is_not_written_from_nothing() {
+        let store = FakeStore::new();
+        let layout = Layout::of("books");
+        record_member(&store, &layout, "pc", &Json, member("x", 1, None, "pc")).unwrap();
+        store.fail(Op::Get, Kind::Offline);
+        assert_eq!(record_member(&store, &layout, "pc", &Json, member("y", 2, None, "pc")).unwrap_err().kind, Kind::Offline);
+        assert_eq!(store.writes().len(), 1, "only the first record was written");
+        assert_eq!(own_members(&store, &layout, "pc", &Json).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_refused_write_leaves_the_file_as_it_was() {
+        let (store, layout) = two_devices();
+        let before = store.bytes("positions-pc.json");
+        for kind in [Kind::Full, Kind::Busy, Kind::SignIn, Kind::Offline] {
+            store.fail(Op::Put, kind);
+            assert_eq!(write_own(&store, &layout, "pc", &Json, &[register("a", 300, "pc")]).unwrap_err().kind, kind);
+            assert_eq!(store.bytes("positions-pc.json"), before);
+        }
+    }
+
+    #[test]
+    fn an_older_copy_coming_back_never_beats_a_newer_record() {
+        let (store, layout) = two_devices();
+        write_own(&store, &layout, "pc", &Json, &[register("a", 150, "pc")]).unwrap();
+        // The phone's file comes back as it was before its newest save.
+        store.plant("positions-phone.json", &Format::<Register>::render(&Json, &[register("a", 120, "phone")]).unwrap());
+        assert_eq!(registers(&store, &layout, &Json).unwrap().unwrap()["a"].time, 150);
+    }
+
+    #[test]
+    fn a_clock_ahead_wins_whatever_the_order_of_the_saves() {
+        // Accepted for one person (spec §6.2, §11): the device's own clock decides.
+        let store = FakeStore::new();
+        let layout = Layout::of("positions");
+        write_own(&store, &layout, "tablet", &Json, &[register("a", 5_000, "tablet")]).unwrap();
+        write_own(&store, &layout, "pc", &Json, &[register("a", 1_000, "pc")]).unwrap();
+        assert_eq!(registers(&store, &layout, &Json).unwrap().unwrap()["a"].device, "tablet");
+    }
+
+    #[test]
+    fn a_blob_that_cannot_be_fetched_is_the_stores_failure() {
+        let store = FakeStore::new();
+        assert_eq!(download_blob(&store, "book-fp-a.epub", |_| true).unwrap_err().kind, Kind::NotFound);
+        store.plant("book-fp-a.epub", b"bytes");
+        store.fail(Op::Get, Kind::Offline);
+        assert_eq!(download_blob(&store, "book-fp-a.epub", |_| true).unwrap_err().kind, Kind::Offline);
+    }
+
+    /// A store holding `records` spread at random over the devices' files
+    /// and the legacy file, each file in a random order, some records copied
+    /// into a second file (a value taken from another device keeps its id).
+    fn spread<R: Clone + Serialize + for<'de> Deserialize<'de>>(records: &[R], layout: &Layout, rng: &mut StdRng) -> FakeStore {
+        let mut files: Vec<(String, Vec<R>)> = DEVICES.iter().map(|d| (layout.own(d), Vec::new())).collect();
+        files.push((layout.legacy.clone().unwrap(), Vec::new()));
+        for record in records {
+            let copies = if rng.random_bool(0.3) { 2 } else { 1 };
+            for _ in 0..copies {
+                let i = rng.random_range(0..files.len());
+                files[i].1.push(record.clone());
+            }
+        }
+        let store = FakeStore::new();
+        for (name, mut held) in files {
+            held.shuffle(rng);
+            store.plant(&name, &Json.render(&held).unwrap());
+        }
+        store
+    }
+
+    fn layout() -> Layout {
+        Layout { prefix: "set-".into(), suffix: ".json".into(), legacy: Some("legacy.json".into()) }
+    }
+
+    /// One record per key and device at most, as a device keeps one per key.
+    fn pairs(rng: &mut StdRng) -> Vec<(&'static str, &'static str)> {
+        KEYS.iter().flat_map(|k| DEVICES.iter().map(move |d| (*k, *d))).filter(|_| rng.random_bool(0.6)).collect()
+    }
+
+    #[test]
+    fn registers_merge_alike_in_any_order_and_keep_the_newest_of_every_key() {
+        let layout = layout();
+        for seed in 0..300 {
+            let mut rng = StdRng::seed_from_u64(seed);
+            // Few times, so equal times are common.
+            let records: Vec<Register> = pairs(&mut rng).into_iter().map(|(k, d)| register(k, rng.random_range(0..4), d)).collect();
+            let first = registers(&spread(&records, &layout, &mut rng), &layout, &Json).unwrap().unwrap_or_default();
+            let second = registers(&spread(&records, &layout, &mut rng), &layout, &Json).unwrap().unwrap_or_default();
+            assert_eq!(first, second, "seed {seed}");
+            for record in &records {
+                let winner = &first[&record.key];
+                assert!(winner == record || winner.beats(record), "seed {seed}: {record:?} beats {winner:?}");
+            }
+            assert_eq!(first.len(), records.iter().map(|r| &r.key).collect::<HashSet<_>>().len(), "seed {seed}: no key is lost");
+        }
+    }
+
+    #[test]
+    fn members_merge_alike_in_any_order_and_follow_the_last_adding_and_removal() {
+        let layout = layout();
+        for seed in 0..300 {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let records: Vec<Member> = pairs(&mut rng)
+                .into_iter()
+                .map(|(k, d)| {
+                    let removed = rng.random_bool(0.5).then(|| rng.random_range(0..5));
+                    member(k, rng.random_range(0..5), removed, d)
+                })
+                .collect();
+            let first = members(&spread(&records, &layout, &mut rng), &layout, &Json).unwrap().unwrap_or_default();
+            let second = members(&spread(&records, &layout, &mut rng), &layout, &Json).unwrap().unwrap_or_default();
+            assert_eq!(first, second, "seed {seed}");
+            for key in records.iter().map(|r| &r.key).collect::<HashSet<_>>() {
+                let of_key = records.iter().filter(|r| &r.key == key);
+                let added = of_key.clone().map(|r| r.added).max();
+                let removed = of_key.filter_map(|r| r.removed).max();
+                // Spec §6.3: in the set when the newest adding is later than the newest removal.
+                let present = removed.is_none_or(|removed| added > Some(removed));
+                assert_eq!(first[key].present(), present, "seed {seed}, key {key}: {records:?}");
+            }
+        }
     }
 }
