@@ -8,20 +8,23 @@ to Claude Code.
 SyncKit ([github.com/OlegG90/synckit](https://github.com/OlegG90/synckit), public, MIT) is a Rust library that gives the maintainer's Tauri apps (Book Reader, PswManager, later others)
 synchronisation between one person's devices **as an add-on**: stores (WebDAV and a network folder first,
 clouds as extras), sign-in, a background engine and merge rules for common kinds of data. The source of
-truth is [docs/spec.md](docs/spec.md). There is no library code yet; `spikes/` holds the probes the spec
-relies on, with results in [spikes/RESULTS.md](spikes/RESULTS.md).
+truth is [docs/spec.md](docs/spec.md). The library is one crate, `synckit`, at the repository root, with
+a cargo feature per store (spec §3); `spikes/` holds the probes the spec relies on, with results in
+[spikes/RESULTS.md](spikes/RESULTS.md).
 
 | Path | What |
 |---|---|
 | `docs/spec.md` | The specification (behaviour, interfaces, adoption steps, open questions) |
+| `src/store.rs`, `error.rs` | The `Store` interface and its one error type |
+| `src/webdav.rs`, `folder.rs`, `dal.rs` | WebDAV and a folder, over OpenDAL |
+| `src/cloud.rs`, `dropbox.rs`, `gdrive.rs`, `onedrive.rs`, `oauth.rs`, `http.rs` | The clouds and their sign-in |
+| `src/engine.rs`, `classes.rs` | The background engine and the data classes' files and merge rules |
+| `src/platform.rs`, `runtime.rs`, `secret.rs` | What the app gives (credentials, network, browser), the async runtime, secrets |
 | `spikes/opendal-probe` | Probes a store: `webdav-local`, `webdav <url>`, `fs <dir>` |
 | `spikes/size-probe` | What OpenDAL adds to a release binary |
 | `spikes/android-check` | `cargo check` of OpenDAL for `aarch64-linux-android` without the NDK |
 | `spikes/RESULTS.md` | What the spikes found |
 | `.cargo/config.toml` | clang for ring on Windows ARM64 |
-
-The library itself will be one crate, `synckit`, at the repository root, with a cargo feature per store
-(spec §3).
 
 ## Principles that decide design questions
 
@@ -79,6 +82,10 @@ new tag in its own PR.
 ## Building and testing
 
 ```
+cargo test                                    # the library, every store feature on
+cargo clippy --all-targets
+cargo test --no-default-features              # the engine and the classes alone
+
 cd spikes/opendal-probe
 cargo build
 cargo run -- webdav-local                     # an in-process WebDAV server, no setup
