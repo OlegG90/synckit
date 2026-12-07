@@ -14,6 +14,7 @@ use tokio::runtime::Runtime;
 fn runtime() -> &'static Runtime {
     static RUNTIME: OnceLock<Runtime> = OnceLock::new();
     RUNTIME.get_or_init(|| {
+        #[cfg(feature = "webdav")]
         install_tls();
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
@@ -30,9 +31,9 @@ fn runtime() -> &'static Runtime {
 // ring's provider is deprecated for lacking post-quantum key exchange; the
 // apps' TLS is ring, so SyncKit keeps to it until they move together.
 #[allow(deprecated)]
+#[cfg(feature = "webdav")]
 fn install_tls() {
     let _ = rustls::crypto::ring::default_provider().install_default();
-    #[cfg(feature = "webdav")]
     opendal_http_transport_reqwest::install_default();
 }
 

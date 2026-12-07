@@ -13,8 +13,8 @@ exclude = ["spikes"]
 [features]
 default = ["webdav", "folder", "dropbox", "gdrive", "onedrive"]
 # A WebDAV server (a NAS): OpenDAL for reading, SyncKit's own conditional PUT.
-webdav = ["dal", "http", "opendal/services-webdav", "dep:opendal-http-transport-reqwest"]
-# A folder: a local path or a UNC path to a network share.
+webdav = ["dal", "http", "dep:rustls", "opendal/services-webdav", "opendal/http-transport-reqwest-rustls-no-provider", "dep:opendal-http-transport-reqwest"]
+# A folder: a local path or a UNC path to a network share. No network code.
 folder = ["dal", "opendal/services-fs"]
 # The clouds, each the app's own folder in it, signed in with OAuth.
 dropbox = ["http"]
@@ -22,13 +22,14 @@ gdrive = ["http"]
 onedrive = ["http"]
 # Inner parts the stores share: OpenDAL on its runtime, and SyncKit's HTTP
 # client. Without any store, SyncKit is the engine and the classes alone.
-dal = ["dep:opendal", "opendal/layers-timeout", "dep:rustls", "dep:tokio"]
+dal = ["dep:opendal", "opendal/layers-timeout", "dep:tokio"]
 http = ["dep:ureq"]
 
 [dependencies]
 # Default features pull reqwest with rustls on aws-lc-rs; the apps use rustls
 # on ring, so SyncKit takes the transport without a provider and installs ring.
-opendal = { version = "0.59.5", default-features = false, features = ["executors-tokio", "auto-register-services", "http-transport-reqwest-rustls-no-provider"], optional = true }
+# Only WebDAV turns the transport on: a folder needs no HTTP.
+opendal = { version = "0.59.5", default-features = false, features = ["executors-tokio", "auto-register-services"], optional = true }
 opendal-http-transport-reqwest = { version = "0.59.5", default-features = false, features = ["rustls-no-provider"], optional = true }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"], optional = true }
 # The runtime OpenDAL's futures run on: SyncKit's own, one thread.

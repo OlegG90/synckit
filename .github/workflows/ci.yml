@@ -56,6 +56,15 @@ jobs:
         run: cargo test
       - name: Test, the engine and the classes alone
         run: cargo test --no-default-features
+      # A folder needs no network: its build holds no HTTP or TLS crate (spec §3).
+      - name: Test, the folder alone
+        shell: bash
+        run: |
+          cargo test --no-default-features --features folder
+          if cargo tree --no-default-features --features folder -e normal --prefix none | grep -E '^(ring|rustls|reqwest|hyper) '; then
+            echo "The folder-only build pulls in an HTTP or TLS crate." >&2
+            exit 1
+          fi
 
   android:
     name: Build (Android arm64)
