@@ -5,9 +5,8 @@
 use crate::error::{Kind, StoreError};
 #[cfg(feature = "webdav")]
 use crate::secret::Secret;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
-use std::sync::Arc;
 use ureq::config::RedirectAuthHeaders;
 use ureq::tls::TlsConfig;
 use ureq::Agent;
@@ -35,11 +34,16 @@ pub struct Reply {
     pub retry_after: Option<u64>,
 }
 
-/// One client for SyncKit, so connections to a server are reused. Its TLS is
-/// rustls on ring, the apps' TLS, whatever provider the process has.
+/// rustls on ring, the apps' TLS, for every HTTP client SyncKit makes.
 // ring's provider is deprecated for lacking post-quantum key exchange; the
 // apps' TLS is ring, so SyncKit keeps to it until they move together.
 #[allow(deprecated)]
+pub fn ring_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
+/// One client for SyncKit, so connections to a server are reused. Its TLS is
+/// rustls on ring, whatever provider the process has.
 fn agent() -> &'static Agent {
     static AGENT: OnceLock<Agent> = OnceLock::new();
     AGENT.get_or_init(|| {
@@ -52,7 +56,7 @@ fn agent() -> &'static Agent {
             .timeout_connect(Some(CONNECT_TIMEOUT))
             .user_agent(concat!("SyncKit/", env!("CARGO_PKG_VERSION")))
             .redirect_auth_headers(RedirectAuthHeaders::SameHost)
-            .tls_config(TlsConfig::builder().unversioned_rustls_crypto_provider(Arc::new(rustls::crypto::ring::default_provider())).build())
+            .tls_config(TlsConfig::builder().unversioned_rustls_crypto_provider(Arc::new(ring_provider())).build())
             .build()
             .into()
     })

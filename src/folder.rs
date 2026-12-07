@@ -1,22 +1,24 @@
 //! A folder as a store (spec §4.2): a local path, or a UNC path that Windows
-//! reaches over SMB. OpenDAL's `fs` writes through a temporary file and a
-//! rename, so a reader never sees half a file. A folder has no tags: a file's
-//! revision is the hash of its content.
+//! reaches over SMB. OpenDAL's `fs` lists, reads and deletes; a write is
+//! SyncKit's own, through a temporary file and a rename, so a reader never
+//! sees half a file. A folder has no tags: a file's revision is the hash of
+//! its content.
 //!
 //! Windows refuses the rename while another program has the file open; that
 //! is the file being busy, not a permission problem, and passes in moments.
 //!
 //! The folder may be one of the person's own, so the store leaves nothing of
-//! its own in it: it never creates the folder, and it removes its temporary
-//! folder again once that is empty.
+//! its own in it: it never creates the folder (OpenDAL's own write would),
+//! and it removes its temporary folder again once that is empty.
 
 use crate::dal;
 use crate::error::{Kind, StoreError};
 use crate::runtime::run;
 use crate::store::{self, sha256_hex, Caps, Conditional, Entry, Precondition, Quota, Revision, Store};
 use opendal::{services, Operator};
-use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::io::{self, Write};
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Where the temporary files of a replace wait, inside the folder.
@@ -49,44 +51,25 @@ impl Folder {
         move |e| dal::error(e, "The folder", what, Kind::Busy)
     }
 
-    /// The operator on the folder, once the folder can be reached. Refuses to
-    /// work while it can't (a share that is offline, a folder that was
-    /// removed), so it is never mistaken for an empty one. The first call
-    /// builds the operator, which makes the temporary folder, and removes
-    /// that folder again.
-    fn operator(&self) -> Result<Operator, StoreError> {
-        if !self.root.is_dir() {
-            return Err(StoreError::offline(format!("{} can't be reached", self.root.display())));
+    /// Refuses to work while the folder itself can't be reached (a share that
+    /// is offline, a folder that was removed), so it is never mistaken for an
+    /// empty one.
+    fn reachable(&self) -> Result<(), StoreError> {
+        if self.root.is_dir() {
+            Ok(())
+        } else {
+            Err(StoreError::offline(format!("{} can't be reached", self.root.display())))
         }
+    }
+
+    /// OpenDAL's operator on the folder, once the folder can be reached.
+    fn operator(&self) -> Result<Operator, StoreError> {
+        self.reachable()?;
         if let Some(op) = self.operator.get() {
             return Ok(op.clone());
         }
-        let root = self.root.to_string_lossy();
-        let temp = self.temp_dir();
-        let built = Operator::new(services::Fs::default().root(&root).atomic_write_dir(&temp.to_string_lossy())).map_err(|e| self.tidied(Folder::error("open")(e)))?;
-        self.tidy();
+        let built = Operator::new(services::Fs::default().root(&self.root.to_string_lossy())).map_err(Folder::error("open"))?;
         Ok(self.operator.get_or_init(|| dal::limited(built)).clone())
-    }
-
-    /// Where the temporary files of a replace wait.
-    fn temp_dir(&self) -> PathBuf {
-        self.root.join(TEMP_DIR)
-    }
-
-    /// Removes the temporary folder if it is empty. Another device's write
-    /// may be using it, or it may be gone: either way it is left as it is.
-    fn tidy(&self) {
-        let _ = std::fs::remove_dir(self.temp_dir());
-    }
-
-    /// A failure while the temporary folder is gone as `Busy`: another
-    /// device's tidying removed it in the middle of a write, which a moment
-    /// later makes it again.
-    fn tidied(&self, e: StoreError) -> StoreError {
-        match e.kind {
-            Kind::NotFound | Kind::Http { .. } if self.root.is_dir() && !self.temp_dir().is_dir() => StoreError::new(Kind::Busy, e.message),
-            _ => e,
-        }
     }
 
     /// Checks a precondition against the file as it is now.
@@ -103,6 +86,67 @@ impl Folder {
             Precondition::IfMatch(_) => Err(StoreError::unsupported("A folder knows its files by their content, not by tags.")),
         }
     }
+}
+
+/// Writes a file whole under `root`: the bytes go to a new file in the
+/// temporary folder, which a rename then puts in place, and the temporary
+/// folder is removed once it is empty. The file's folders under the root are
+/// made as needed; the root never is. `absent`: only when there is no such
+/// file yet.
+fn write(root: &Path, path: &str, data: &[u8], absent: bool) -> Result<(), StoreError> {
+    let failed = |what: &'static str| move |e: io::Error| io_error(e, path, what);
+    let relative = Path::new(path);
+    if !relative.components().all(|c| matches!(c, Component::Normal(_))) || relative.file_name().is_none() {
+        return Err(StoreError::unsupported(format!("{path} is not a file in the folder")));
+    }
+    let mut dir = root.to_path_buf();
+    for part in relative.parent().into_iter().flat_map(Path::components) {
+        dir.push(part);
+        make_dir(&dir).map_err(failed("make a folder for"))?;
+    }
+    let target = root.join(relative);
+    if absent && target.exists() {
+        return Err(StoreError::new(Kind::Changed, format!("{path} is in the folder already")));
+    }
+    let temp_dir = root.join(TEMP_DIR);
+    make_dir(&temp_dir).map_err(failed("write"))?;
+    let name = relative.file_name().unwrap_or_default().to_string_lossy();
+    let temp = temp_dir.join(format!("{name}.{:016x}", rand::random::<u64>()));
+    // Another device's tidying may remove the temporary folder right after
+    // it was made: the write is busy for a moment.
+    let mut file = std::fs::File::options().write(true).create_new(true).open(&temp).map_err(|e| match e.kind() {
+        io::ErrorKind::NotFound => StoreError::new(Kind::Busy, format!("The folder write of {path} lost its temporary folder")),
+        _ => io_error(e, path, "write"),
+    })?;
+    let written = file.write_all(data).and_then(|()| file.sync_all());
+    drop(file);
+    let moved = written.and_then(|()| std::fs::rename(&temp, &target));
+    if moved.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    let _ = std::fs::remove_dir(&temp_dir);
+    moved.map_err(failed("write"))
+}
+
+/// Makes a folder whose parent is there; one that is there already is fine.
+/// A missing parent is the root gone.
+fn make_dir(dir: &Path) -> io::Result<()> {
+    match std::fs::create_dir(dir) {
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        made => made,
+    }
+}
+
+/// A failure of the disk as a store failure: a file another program has open
+/// is busy; a folder that went missing is the folder out of reach.
+fn io_error(e: io::Error, path: &str, what: &str) -> StoreError {
+    let message = format!("The folder could not {what} {path}: {e}");
+    let kind = match (e.kind(), e.raw_os_error()) {
+        (io::ErrorKind::PermissionDenied, _) | (_, Some(32 | 33)) => Kind::Busy,
+        (io::ErrorKind::NotFound, _) => Kind::Offline,
+        _ => Kind::Http { status: 0 },
+    };
+    StoreError::new(kind, message)
 }
 
 impl Store for Folder {
@@ -141,28 +185,24 @@ impl Store for Folder {
     }
 
     fn put(&self, path: &str, data: &[u8], when: Precondition) -> Result<Revision, StoreError> {
+        self.reachable()?;
         self.check(path, &when)?;
         let absent = when == Precondition::IfAbsent;
         let started = Instant::now();
-        let buffer = opendal::Buffer::from(data.to_vec());
-        let written = loop {
-            let bytes = buffer.clone();
-            let written = self.operator().and_then(|op| {
-                let owned = path.to_string();
-                run(async move {
-                    let write = op.write_with(&owned, bytes);
-                    let write = if absent { write.if_not_exists(true) } else { write };
-                    write.await.map(|_| ()).map_err(Folder::error("write"))
-                })
-                .map_err(|e| self.tidied(e))
+        let bytes: Arc<[u8]> = data.into();
+        loop {
+            let (root, owned, bytes) = (self.root.clone(), path.to_string(), bytes.clone());
+            // On SyncKit's runtime, so a share that stops answering fails the call in time.
+            let written = run(async move {
+                tokio::task::spawn_blocking(move || write(&root, &owned, &bytes, absent))
+                    .await
+                    .unwrap_or_else(|_| Err(StoreError::other("The folder write broke off.")))
             });
             match written {
                 Err(e) if e.kind == Kind::Busy && started.elapsed() < BUSY_FOR => std::thread::sleep(BUSY_STEP),
-                written => break written,
+                written => return written.map(|()| Revision::of_content(data)),
             }
-        };
-        self.tidy();
-        written.map(|()| Revision::of_content(data))
+        }
     }
 
     fn delete(&self, path: &str, when: Precondition) -> Result<(), StoreError> {
@@ -240,6 +280,18 @@ mod tests {
         std::fs::create_dir(&gone).unwrap();
         store.put("x", b"x", Precondition::None).unwrap();
         assert_eq!(store.get("x").unwrap().0, b"x", "the folder is used once it is there");
+    }
+
+    #[test]
+    fn a_write_never_makes_the_folder_and_stays_inside_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let gone = dir.path().join("gone");
+        // The folder went away after the store found it.
+        assert_eq!(write(&gone, "sub/a.json", b"a", false).unwrap_err().kind, Kind::Offline);
+        assert!(!gone.exists(), "neither the folder nor the file's folder is made");
+        for outside in ["../a.json", "", "sub/../../a.json"] {
+            assert_eq!(write(dir.path(), outside, b"a", false).unwrap_err().kind, Kind::Unsupported, "{outside:?}");
+        }
     }
 
     #[test]

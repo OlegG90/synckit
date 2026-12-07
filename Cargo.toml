@@ -13,7 +13,7 @@ exclude = ["spikes"]
 [features]
 default = ["webdav", "folder", "dropbox", "gdrive", "onedrive"]
 # A WebDAV server (a NAS): OpenDAL for reading, SyncKit's own conditional PUT.
-webdav = ["dal", "http", "dep:rustls", "opendal/services-webdav", "opendal/http-transport-reqwest-rustls-no-provider", "dep:opendal-http-transport-reqwest"]
+webdav = ["dal", "http", "opendal/services-webdav", "opendal/http-transport-reqwest-rustls-no-provider", "dep:opendal-http-transport-reqwest"]
 # A folder: a local path or a UNC path to a network share. No network code.
 folder = ["dal", "opendal/services-fs"]
 # The clouds, each the app's own folder in it, signed in with OAuth.
