@@ -1196,6 +1196,8 @@ mod tests {
         let first = state_after(&error(Kind::Http { status: 500 }), 10, &StoreState::Idle { last_ok: 0 }).unwrap();
         let second = state_after(&error(Kind::Http { status: 502 }), 20, &first).unwrap();
         assert_eq!(second, StoreState::Error { message: "no".into(), since: 10 }, "the failure lasts since its first time");
+        let forbidden = state_after(&error(Kind::Forbidden), 1, &StoreState::Unknown).unwrap();
+        assert!(matches!(forbidden, StoreState::Error { .. }) && !blocks(&forbidden), "a refused permission is about a path, not the login");
     }
 
     #[test]

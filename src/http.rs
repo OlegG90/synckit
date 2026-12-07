@@ -127,7 +127,10 @@ pub fn from_reply(what: &str, reply: &Reply) -> StoreError {
         409 | 403 if said.contains("insufficient_space") || said.contains("storageQuotaExceeded") => Kind::Full,
         // Drive says it is rate limited with a 403.
         403 if said.contains("ateLimitExceeded") => Kind::RateLimited { after: reply.retry_after.map(Duration::from_secs) },
-        401 | 403 => Kind::SignIn,
+        // A token without the scopes needed: signing in again asks for them.
+        403 if said.contains("insufficientScopes") || said.contains("ACCESS_TOKEN_SCOPE_INSUFFICIENT") || said.contains("missing_scope") => Kind::SignIn,
+        401 => Kind::SignIn,
+        403 => Kind::Forbidden,
         404 => Kind::NotFound,
         412 => Kind::Changed,
         // WebDAV's Locked: another client holds the file.
@@ -137,7 +140,8 @@ pub fn from_reply(what: &str, reply: &Reply) -> StoreError {
         507 => Kind::Full,
         status => Kind::Http { status },
     };
-    StoreError::new(kind, format!("{what} failed ({}): {}", reply.status, said.trim()))
+    let why = if kind == Kind::Forbidden { crate::error::FORBIDDEN } else { "" };
+    StoreError::new(kind, format!("{what} failed ({}): {why}{}", reply.status, said.trim()))
 }
 
 /// Why a request got no answer, sorted and said in plain words.
@@ -212,6 +216,15 @@ mod tests {
     #[test]
     fn answers_are_sorted_by_status() {
         assert_eq!(from_reply("PUT", &reply(401)).kind, Kind::SignIn);
+        let forbidden = from_reply("WebDAV upload", &reply(403));
+        assert_eq!(forbidden.kind, Kind::Forbidden);
+        assert_eq!(forbidden.message, "WebDAV upload failed (403): the login is accepted, but it may not do this here. nope");
+        let said = |body: &str| from_reply("PUT", &Reply { status: 403, body: body.as_bytes().to_vec(), etag: None, retry_after: None }).kind;
+        assert_eq!(said(r#"{"error":{"errors":[{"reason":"insufficientScopes"}]}}"#), Kind::SignIn, "a token without the scopes");
+        assert_eq!(said(r#"{"error":{"details":[{"reason":"ACCESS_TOKEN_SCOPE_INSUFFICIENT"}]}}"#), Kind::SignIn);
+        assert_eq!(said(r#"{"error_summary":"missing_scope/"}"#), Kind::SignIn);
+        assert_eq!(said(r#"{"error":{"errors":[{"reason":"storageQuotaExceeded"}]}}"#), Kind::Full);
+        assert_eq!(said(r#"{"error":{"errors":[{"reason":"userRateLimitExceeded"}]}}"#), Kind::RateLimited { after: None });
         assert_eq!(from_reply("PUT", &reply(412)).kind, Kind::Changed);
         assert_eq!(from_reply("PUT", &reply(423)).kind, Kind::Busy);
         assert_eq!(from_reply("PUT", &reply(429)).kind, Kind::RateLimited { after: Some(Duration::from_secs(120)) });

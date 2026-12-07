@@ -140,7 +140,8 @@ impl Login {
 
     /// Passes a call's outcome on; a turned-down login drops the access token,
     /// so the next call signs in again and says what is wrong instead of
-    /// reusing a revoked token until it expires.
+    /// reusing a revoked token until it expires. A login that may not do
+    /// this (`Forbidden`) keeps its token.
     pub(crate) fn settle<T>(&self, result: Result<T, StoreError>) -> Result<T, StoreError> {
         if matches!(&result, Err(e) if e.kind == Kind::SignIn) {
             self.tokens.clear();

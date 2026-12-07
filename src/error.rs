@@ -13,6 +13,9 @@ pub enum Kind {
     Offline,
     /// The login was turned down (an expired or revoked token, a wrong password).
     SignIn,
+    /// The login was accepted, but it may not do this here (a read-only share,
+    /// a folder the account may not write to).
+    Forbidden,
     /// A condition failed: someone else wrote first.
     Changed,
     /// The file is in use (a folder's replace was refused).
@@ -32,6 +35,9 @@ pub enum Kind {
     /// The store cannot do what was asked: a programming error.
     Unsupported,
 }
+
+/// What a `Forbidden` failure's message says first, before the store's words.
+pub(crate) const FORBIDDEN: &str = "the login is accepted, but it may not do this here. ";
 
 /// A store failure: its kind and the sentence shown for it.
 #[derive(Debug, Clone, PartialEq, Eq)]
