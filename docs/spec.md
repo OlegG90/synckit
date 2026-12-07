@@ -44,7 +44,8 @@ app ──(adapter: schema, hooks, status view)──▶ SyncKit
 
 - **One crate, `synckit`**, with a cargo feature per store: `webdav`, `folder`, `dropbox`, `gdrive`,
   `onedrive` (all on by default). Without any of them SyncKit is the engine and the data classes alone, with
-  no network code, and `folder` alone adds none either (no HTTP or TLS crate). The platform document store (Android SAF) is implemented by the app through a trait (§4.6).
+  no network code, and `folder` alone adds none either (no HTTP or TLS crate). The platform document store
+  (Android SAF) is implemented by the app through a trait (§4.6).
 - **Threading.** The engine runs on **its own worker thread**. Stores are synchronous to their callers; the
   ones built on OpenDAL hand each call to SyncKit's private tokio runtime (one worker thread, made on first
   use) and wait for it, so they work the same from a plain thread and from a thread of the app's own runtime.
@@ -108,7 +109,7 @@ only datasets that write per-device files (classes B, C, D) use it.
 | Store | Base | Revision | Conditional | Notes |
 |---|---|---|---|---|
 | **WebDAV** (`webdav`) | OpenDAL `webdav` for list / get / delete / stat; **SyncKit's own `PUT`** for writes | ETag | `Atomic` via `If-Match` / `If-None-Match: *`; `412` → `Changed` | OpenDAL's webdav refuses conditional writes (`Unsupported`); the server enforces them. Apache gives a **weak** ETag for a file under a second old: a weak tag is never kept as the revision to write against — SyncKit stats the file again once it has settled (≥ 1.5 s), and a `412` against a tag it could not strengthen is checked by content before it counts as `Changed` |
-| **Folder** (`folder`) | OpenDAL `fs` with `atomic_write_dir` (temp file + rename) | `Hash` | `ContentOnly`; `IfAbsent` native | A UNC path (`\\nas\share\…`) is SMB done by Windows. A replace refused because another program has the file open (`PermissionDenied`, os error 5) is `Busy`, not a permission problem. The folder may be the person's own, so the store never creates it (a missing folder is `Offline` on every call, not an empty one) and removes its temporary folder `.synckit-tmp` after a write once it is empty; a write whose temporary folder another device removed meanwhile is tried again as `Busy` |
+| **Folder** (`folder`) | OpenDAL `fs` with `atomic_write_dir` (temp file + rename) | `Hash` | `ContentOnly`; `IfAbsent` native | A UNC path (`\\nas\share\…`) is SMB done by Windows. A replace refused because another program has the file open (`PermissionDenied`, os error 5) is `Busy`, not a permission problem. The folder may be the person's own, so the store never creates it (a missing folder is `Offline` on every call, not an empty one) and removes its temporary folder `.synckit-tmp` once it is empty (OpenDAL makes it when the store is first used, a write when it needs it); a write whose temporary folder another device removed meanwhile is tried again as `Busy` |
 | **Dropbox** | Book Reader's client (ureq), moved as is; OpenDAL `dropbox` later, optional (§10, step 5) | `Hash` of the content | `None` now; `Atomic` (`update` mode with `rev`) with PswManager's clouds (§10, step 4) | the app's folder, flat |
 | **Google Drive** | Book Reader's client (ureq), moved as is; OpenDAL `gdrive` later, optional | `Hash` | `None` now; `CheckThenWrite` on `version` later | the hidden app-data folder, flat; duplicate names: the oldest file wins |
 | **OneDrive** | Book Reader's client (ureq), moved as is; OpenDAL `onedrive` later, optional | `Hash` | `None` now; `Atomic` (`If-Match`) later | the app's folder, flat; a new refresh token on every refresh is kept; names with `"*:<>?|` get `_` |
@@ -169,8 +170,9 @@ One error type for every store; each kind has one handling in the engine (§5.3)
 - **Plain `http://`** is allowed only to private addresses, single-label names, `.local` / `.lan` and
   Tailscale (`100.64.0.0/10`, `*.ts.net`); anything else is refused for `http`. Basic auth over `http`
   sends the password in the clear, so the setup says so once.
-- **TLS:** rustls with the **ring** provider, the same as the apps (SyncKit installs it and the HTTP
-  transport on start, as `opendal-http-transport-reqwest` with `rustls-no-provider` requires). A NAS with a
+- **TLS:** rustls with the **ring** provider, the same as the apps (SyncKit installs it for OpenDAL's HTTP
+  transport on start, as `opendal-http-transport-reqwest` with `rustls-no-provider` requires, and gives it to
+  its own client, ureq, which would otherwise fall back to aws-lc-rs). A NAS with a
   self-signed certificate (QNAP's default) is refused by normal validation; the store may instead **pin the
   certificate's SHA-256 fingerprint**, shown to the person once when the store is set up. A real
   certificate (`tailscale cert`, Let's Encrypt) needs no pin.

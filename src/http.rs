@@ -7,7 +7,9 @@ use crate::error::{Kind, StoreError};
 use crate::secret::Secret;
 use std::sync::OnceLock;
 use std::time::Duration;
+use std::sync::Arc;
 use ureq::config::RedirectAuthHeaders;
+use ureq::tls::TlsConfig;
 use ureq::Agent;
 
 /// The largest file read: a big illustrated book, with room to spare.
@@ -33,7 +35,11 @@ pub struct Reply {
     pub retry_after: Option<u64>,
 }
 
-/// One client for SyncKit, so connections to a server are reused.
+/// One client for SyncKit, so connections to a server are reused. Its TLS is
+/// rustls on ring, the apps' TLS, whatever provider the process has.
+// ring's provider is deprecated for lacking post-quantum key exchange; the
+// apps' TLS is ring, so SyncKit keeps to it until they move together.
+#[allow(deprecated)]
 fn agent() -> &'static Agent {
     static AGENT: OnceLock<Agent> = OnceLock::new();
     AGENT.get_or_init(|| {
@@ -46,6 +52,7 @@ fn agent() -> &'static Agent {
             .timeout_connect(Some(CONNECT_TIMEOUT))
             .user_agent(concat!("SyncKit/", env!("CARGO_PKG_VERSION")))
             .redirect_auth_headers(RedirectAuthHeaders::SameHost)
+            .tls_config(TlsConfig::builder().unversioned_rustls_crypto_provider(Arc::new(rustls::crypto::ring::default_provider())).build())
             .build()
             .into()
     })

@@ -61,7 +61,8 @@ jobs:
         shell: bash
         run: |
           cargo test --no-default-features --features folder
-          if cargo tree --no-default-features --features folder -e normal --prefix none | grep -E '^(ring|rustls|reqwest|hyper) '; then
+          tree=$(cargo tree --no-default-features --features folder -e normal --prefix none)
+          if grep -E '^(ring|rustls|reqwest|hyper) ' <<< "$tree"; then
             echo "The folder-only build pulls in an HTTP or TLS crate." >&2
             exit 1
           fi

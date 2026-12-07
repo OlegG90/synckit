@@ -31,7 +31,7 @@ pub struct Folder {
     root: PathBuf,
     /// Made on the first call that finds the folder: OpenDAL creates a
     /// missing root when it builds, and a folder that is gone must stay gone.
-    op: OnceLock<Operator>,
+    operator: OnceLock<Operator>,
 }
 
 impl Folder {
@@ -41,7 +41,7 @@ impl Folder {
         if !root.is_absolute() {
             return Err("The sync folder must be a full path.".into());
         }
-        Ok(Folder { root: root.to_path_buf(), op: OnceLock::new() })
+        Ok(Folder { root: root.to_path_buf(), operator: OnceLock::new() })
     }
 
     /// An OpenDAL failure as a store failure: a refused permission is a file in use.
@@ -51,26 +51,42 @@ impl Folder {
 
     /// The operator on the folder, once the folder can be reached. Refuses to
     /// work while it can't (a share that is offline, a folder that was
-    /// removed), so it is never mistaken for an empty one.
-    fn op(&self) -> Result<Operator, StoreError> {
+    /// removed), so it is never mistaken for an empty one. The first call
+    /// builds the operator, which makes the temporary folder, and removes
+    /// that folder again.
+    fn operator(&self) -> Result<Operator, StoreError> {
         if !self.root.is_dir() {
             return Err(StoreError::offline(format!("{} can't be reached", self.root.display())));
         }
-        if let Some(op) = self.op.get() {
+        if let Some(op) = self.operator.get() {
             return Ok(op.clone());
         }
         let root = self.root.to_string_lossy();
-        let temp = self.root.join(TEMP_DIR);
-        let built = Operator::new(services::Fs::default().root(&root).atomic_write_dir(&temp.to_string_lossy())).map_err(Folder::error("open"))?;
-        // Building makes the temporary folder; a write makes it again when it needs it.
+        let temp = self.temp_dir();
+        let built = Operator::new(services::Fs::default().root(&root).atomic_write_dir(&temp.to_string_lossy())).map_err(|e| self.tidied(Folder::error("open")(e)))?;
         self.tidy();
-        Ok(self.op.get_or_init(|| dal::limited(built)).clone())
+        Ok(self.operator.get_or_init(|| dal::limited(built)).clone())
+    }
+
+    /// Where the temporary files of a replace wait.
+    fn temp_dir(&self) -> PathBuf {
+        self.root.join(TEMP_DIR)
     }
 
     /// Removes the temporary folder if it is empty. Another device's write
     /// may be using it, or it may be gone: either way it is left as it is.
     fn tidy(&self) {
-        let _ = std::fs::remove_dir(self.root.join(TEMP_DIR));
+        let _ = std::fs::remove_dir(self.temp_dir());
+    }
+
+    /// A failure while the temporary folder is gone as `Busy`: another
+    /// device's tidying removed it in the middle of a write, which a moment
+    /// later makes it again.
+    fn tidied(&self, e: StoreError) -> StoreError {
+        match e.kind {
+            Kind::NotFound | Kind::Http { .. } if self.root.is_dir() && !self.temp_dir().is_dir() => StoreError::new(Kind::Busy, e.message),
+            _ => e,
+        }
     }
 
     /// Checks a precondition against the file as it is now.
@@ -103,7 +119,7 @@ impl Store for Folder {
     }
 
     fn list(&self, dir: &str) -> Result<Vec<Entry>, StoreError> {
-        let op = self.op()?;
+        let op = self.operator()?;
         let dir = if dir.is_empty() { "/".to_string() } else { format!("{}/", dir.trim_end_matches('/')) };
         let listed = run(async move { op.list(&dir).await.map_err(Folder::error("list")) });
         let entries = match listed {
@@ -117,7 +133,7 @@ impl Store for Folder {
     }
 
     fn get(&self, path: &str) -> Result<(Vec<u8>, Revision), StoreError> {
-        let op = self.op()?;
+        let op = self.operator()?;
         let path = path.to_string();
         let bytes = run(async move { Ok(op.read(&path).await.map_err(Folder::error("read"))?.to_vec()) })?;
         let revision = Revision::of_content(&bytes);
@@ -130,19 +146,18 @@ impl Store for Folder {
         let started = Instant::now();
         let buffer = opendal::Buffer::from(data.to_vec());
         let written = loop {
-            let op = self.op()?;
-            let owned = path.to_string();
             let bytes = buffer.clone();
-            let written = run(async move {
-                let write = op.write_with(&owned, bytes);
-                let write = if absent { write.if_not_exists(true) } else { write };
-                write.await.map(|_| ()).map_err(Folder::error("write"))
+            let written = self.operator().and_then(|op| {
+                let owned = path.to_string();
+                run(async move {
+                    let write = op.write_with(&owned, bytes);
+                    let write = if absent { write.if_not_exists(true) } else { write };
+                    write.await.map(|_| ()).map_err(Folder::error("write"))
+                })
+                .map_err(|e| self.tidied(e))
             });
             match written {
-                // A file that is not found while writing is the temporary
-                // folder, removed by another device's tidying in between.
-                Err(e) if matches!(e.kind, Kind::Busy | Kind::NotFound) && started.elapsed() < BUSY_FOR => std::thread::sleep(BUSY_STEP),
-                Err(e) if e.kind == Kind::NotFound => break Err(StoreError::new(Kind::Busy, e.message)),
+                Err(e) if e.kind == Kind::Busy && started.elapsed() < BUSY_FOR => std::thread::sleep(BUSY_STEP),
                 written => break written,
             }
         };
@@ -155,7 +170,7 @@ impl Store for Folder {
             return Err(StoreError::unsupported("A delete can't wait for a file to be absent."));
         }
         self.check(path, &when)?;
-        let op = self.op()?;
+        let op = self.operator()?;
         let path = path.to_string();
         run(async move { op.delete(&path).await.map_err(Folder::error("delete")) })
     }
@@ -245,15 +260,17 @@ mod tests {
 
     #[test]
     fn a_write_whose_temporary_folder_is_removed_meanwhile_is_tried_again() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
         let (dir, store) = folder();
         store.put("a.json", b"a", Precondition::None).unwrap();
         let temp = dir.path().join(TEMP_DIR);
         // Other devices tidy the temporary folder again and again while this one writes.
-        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
         let tidier = {
             let (stop, temp) = (stop.clone(), temp.clone());
             std::thread::spawn(move || {
-                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                while !stop.load(Ordering::Relaxed) {
                     let _ = std::fs::remove_dir(&temp);
                     std::thread::sleep(Duration::from_millis(1));
                 }
@@ -263,7 +280,7 @@ mod tests {
             store.put("a.json", &[n], Precondition::None).unwrap();
             assert_eq!(store.get("a.json").unwrap().0, [n]);
         }
-        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        stop.store(true, Ordering::Relaxed);
         tidier.join().unwrap();
     }
 }
