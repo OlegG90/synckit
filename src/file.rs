@@ -117,7 +117,9 @@ pub trait FileHooks {
     /// of the version it saved. `None`, saving nothing, when the person
     /// changed the file since: the pass decides again. The app may save other
     /// bytes than it was given (re-encoded, with changes it held in memory):
-    /// the pass reads the local file back and uploads what was saved.
+    /// the pass reads the local file back and uploads what was saved. The
+    /// mark it gives is the one `read_local` gives for that version; one that
+    /// differs reads as the person's save, which only the next pass uploads.
     fn replace_local(&self, bytes: &[u8], mark: &str) -> Result<Option<String>, String>;
 }
 
@@ -200,17 +202,18 @@ pub(crate) fn link_file(store: &dyn Store, path: &str, state: &mut FileState, ho
     if how != Link::KeepLocal && !check(state, hooks, &remote)? {
         return Ok(Synced::Deferred);
     }
-    match how {
-        Link::KeepLocal => upload(store, path, state, hooks, Precondition::IfMatch(remote.revision)),
+    let linked = match how {
+        Link::KeepLocal => return upload(store, path, state, hooks, Precondition::IfMatch(remote.revision)),
         Link::UseRemote => {
             let local = hooks.read_local().map_err(StoreError::other)?;
             download(store, path, state, hooks, remote, &local.mark)
         }
-        Link::Merge => match merge(store, path, state, hooks, remote) {
-            // Linked by now: the next turns are a pass's.
-            Err(e) if e.kind == Kind::Changed => sync_file(store, path, state, hooks),
-            merged => merged,
-        },
+        Link::Merge => merge(store, path, state, hooks, remote),
+    };
+    match linked {
+        // Linked by now, an upload of what was saved met another write: the next turns are a pass's.
+        Err(e) if e.kind == Kind::Changed && state.hash.is_some() => sync_file(store, path, state, hooks),
+        linked => linked,
     }
 }
 
@@ -312,11 +315,9 @@ fn check(state: &mut FileState, hooks: &dyn FileHooks, remote: &Remote) -> Resul
 /// Replaces the local file, still at `mark`, with a verified remote one. A
 /// version the app saved otherwise goes up in the same pass.
 fn download(store: &dyn Store, path: &str, state: &mut FileState, hooks: &dyn FileHooks, remote: Remote, mark: &str) -> Result<Synced, StoreError> {
-    let saved = save(hooks, &remote.bytes, mark)?;
-    if saved.bytes == remote.bytes {
-        *state = FileState::synced(remote.hash, saved.mark, remote.revision);
-    } else {
-        upload_saved(store, path, state, saved, remote)?;
+    match replace_and_read_back(hooks, &remote.bytes, mark)? {
+        Some(saved) if saved.bytes == remote.bytes => *state = FileState::synced(remote.hash, saved.mark, remote.revision),
+        saved => upload_saved(store, path, state, saved, remote)?,
     }
     Ok(Synced::Downloaded)
 }
@@ -329,31 +330,34 @@ fn merge(store: &dyn Store, path: &str, state: &mut FileState, hooks: &dyn FileH
         Merge::Done(merged, report) => (merged, report),
         Merge::Defer => return Ok(Synced::Deferred),
     };
-    let saved = save(hooks, &merged, &local.mark)?;
+    let saved = replace_and_read_back(hooks, &merged, &local.mark)?;
     upload_saved(store, path, state, saved, remote)?;
     Ok(Synced::Merged(report))
 }
 
-/// Uploads a saved local version that holds `remote` and more, against the
-/// revision `remote` was read at.
-fn upload_saved(store: &dyn Store, path: &str, state: &mut FileState, saved: Local, remote: Remote) -> Result<(), StoreError> {
-    // The remote file is in the local one now, and the local one holds what
-    // the store lacks: `Changed` here leads to a merge.
+/// Records that the local file holds `remote` and more, and uploads the
+/// version saved against the revision `remote` was read at. Without one (it
+/// could not be read back), the next pass uploads the local file.
+fn upload_saved(store: &dyn Store, path: &str, state: &mut FileState, saved: Option<Local>, remote: Remote) -> Result<(), StoreError> {
+    // `Changed` on the upload leads to a merge.
     *state = FileState { hash: Some(remote.hash), mark: None, refused: None, revision: None };
-    put(store, path, state, saved, Precondition::IfMatch(remote.revision))
+    match saved {
+        Some(saved) => put(store, path, state, saved, Precondition::IfMatch(remote.revision)),
+        None => Ok(()),
+    }
 }
 
-/// Has the app save `bytes` over the local file still at `mark`, and gives
-/// the version it saved: read back, since an app may save other bytes than
-/// it was given. When the person saved again since, it is the bytes as given,
-/// and the next pass sees the person's version.
-fn save(hooks: &dyn FileHooks, bytes: &[u8], mark: &str) -> Result<Local, StoreError> {
+/// Has the app save `bytes` over the local file still at `mark`, and reads
+/// back the version it saved, since an app may save other bytes than it was
+/// given. If the person saved again in between, it is the bytes as given:
+/// the next pass picks up the person's save. `None` when the file could not
+/// be read back; `Changed` when the person saved before the app could.
+fn replace_and_read_back(hooks: &dyn FileHooks, bytes: &[u8], mark: &str) -> Result<Option<Local>, StoreError> {
     let mark = hooks.replace_local(bytes, mark).map_err(StoreError::other)?.ok_or_else(|| StoreError::new(Kind::Changed, "The local file changed meanwhile."))?;
-    let local = hooks.read_local().map_err(StoreError::other)?;
-    Ok(match local.mark == mark {
+    Ok(hooks.read_local().ok().map(|local| match local.mark == mark {
         true => local,
         false => Local { bytes: bytes.to_vec(), mark },
-    })
+    }))
 }
 
 #[cfg(test)]
@@ -382,6 +386,10 @@ mod tests {
         saved_meanwhile: RefCell<Option<Vec<u8>>>,
         /// Saving what a pass hands over adds this line.
         rewrites: RefCell<Option<&'static str>>,
+        /// Saved by the person right before the local file is next read.
+        saved_before_read: RefCell<Option<Vec<u8>>>,
+        /// The local file cannot be read.
+        unreadable: Cell<bool>,
     }
 
     impl App {
@@ -412,6 +420,12 @@ mod tests {
         fn read_local(&self) -> Result<Local, String> {
             if let Some(meanwhile) = self.meanwhile.borrow_mut().take() {
                 meanwhile();
+            }
+            if let Some(bytes) = self.saved_before_read.borrow_mut().take() {
+                self.save(&bytes);
+            }
+            if self.unreadable.get() {
+                return Err("The file is in use.".into());
             }
             Ok(Local { bytes: self.local(), mark: self.saves.get().to_string() })
         }
@@ -515,6 +529,41 @@ mod tests {
         assert_eq!(unchanged(&store, PATH, &state, &app), Ok(true), "both sides recorded as equal: nothing to read");
         assert_eq!(sync_file(&store, PATH, &mut state, &app), Ok(Synced::Nothing));
         assert_eq!(app.verified.get(), 1);
+    }
+
+    #[test]
+    fn a_save_by_the_person_before_the_read_back_goes_up_on_the_next_pass() {
+        let (store, app, mut state) = linked(b"a");
+        store.plant(PATH, b"a\nc");
+        app.rewrites.replace(Some("z"));
+        app.saved_before_read.replace(Some(b"a\nc\nx".to_vec()));
+        assert_eq!(sync_file(&store, PATH, &mut state, &app), Ok(Synced::Downloaded));
+        assert_eq!(store.bytes(PATH).unwrap(), b"a\nc", "the download as given is what the store has");
+        assert_eq!(sync_file(&store, PATH, &mut state, &app), Ok(Synced::Uploaded));
+        assert_eq!(store.bytes(PATH).unwrap(), b"a\nc\nx");
+    }
+
+    #[test]
+    fn a_save_that_cannot_be_read_back_goes_up_on_the_next_pass() {
+        let (store, app, mut state) = linked(b"a");
+        store.plant(PATH, b"a\nc");
+        app.rewrites.replace(Some("z"));
+        app.unreadable.set(true);
+        assert_eq!(sync_file(&store, PATH, &mut state, &app), Ok(Synced::Downloaded));
+        app.unreadable.set(false);
+        assert_eq!(sync_file(&store, PATH, &mut state, &app), Ok(Synced::Uploaded));
+        assert_eq!(store.bytes(PATH).unwrap(), b"a\nc\nz");
+    }
+
+    #[test]
+    fn using_the_remote_file_when_another_device_writes_before_the_saved_version_goes_up_merges() {
+        let (store, app, mut state) = unlinked(b"x", Some(b"a\nc"));
+        let store = Rc::new(store);
+        app.rewrites.replace(Some("z"));
+        let other = store.clone();
+        app.meanwhile.replace(Some(Box::new(move || other.plant(PATH, b"a\nd"))));
+        assert_eq!(link_file(&*store, PATH, &mut state, &app, Link::UseRemote), Ok(Synced::Merged(serde_json::json!({ "lines": 4 }))));
+        assert_eq!(store.bytes(PATH).unwrap(), app.local(), "linked, and nothing of the other write lost");
     }
 
     #[test]

@@ -341,9 +341,10 @@ For data that is one file with a format-defined merge (KDBX).
   only while the local file is still at `mark`; `None` (the person saved meanwhile) makes the pass decide
   again, so a local save is never replaced unseen. The pass then reads the local file back: an app may save
   other bytes than it was given (re-encoded with a newer key, with changes it held in memory), and what it
-  saved goes up in the same pass, `IfMatch` the revision the pass read (a download that went up so still
-  reports `Downloaded`); a write by another device in between leads to a merge. When the local file is
-  no longer the version `replace_local` named, the person saved again, and the next pass sees it. A mark is the app's string for a version of its local
+  saved goes up in the same pass, `IfMatch` the revision the pass read. A download that went up so still
+  reports `Downloaded`, and a write by another device in between leads to a merge. The mark `replace_local`
+  gives is the one `read_local` gives for that version: a local file at another mark is the person's save,
+  which the next pass uploads, as it does a file that could not be read back. A mark is the app's string for a version of its local
   file (a hash, a time, a counter). Uploading the local file when nothing needs merging does not call `merge`
   (an app that locks its data can still upload on lock and quit).
 - **Linking** an existing remote file to a local one that differs is the app's question (Merge / use remote /
