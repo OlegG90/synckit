@@ -155,6 +155,11 @@ impl Store for Dropbox {
         }
     }
 
+    /// The listing names no revision, so nothing is asked for.
+    fn revision(&self, _path: &str) -> Result<Option<Revision>, StoreError> {
+        Ok(None)
+    }
+
     fn quota(&self) -> Result<Option<Quota>, StoreError> {
         let reply = self.login.settle(self.call("https://api.dropboxapi.com/2/users/get_space_usage", None, Some("application/json"), b"null"))?;
         let reply = self.login.expect(reply, &[200], "Dropbox space")?;

@@ -101,8 +101,9 @@ struct Caps {
 | `Hash(sha256)` | the content itself (a folder has no tags) | by comparing content |
 
 `revision(path)` names a file's version without reading it; `None` when the store cannot say, or there is no
-such file. Its default finds the file in its folder's listing; WebDAV overrides it with a stat (`PROPFIND`,
-depth 0), and a folder answers `None` (its listing has no revisions).
+such file. Its default finds the file in its folder's listing (a listing that fails answers `None`); WebDAV
+overrides it with a stat (`PROPFIND`, depth 0), and a folder and the clouds answer `None` (their listings
+name no revisions).
 
 **Conditional writes.** `Atomic`: the store refuses a write whose condition fails (WebDAV `If-Match`,
 Dropbox `update` with `rev`, OneDrive `If-Match`). `CheckThenWrite`: SyncKit reads the revision right before
@@ -294,14 +295,14 @@ For data that is one file with a format-defined merge (KDBX).
 
 - **Layout:** `<file name>` the person chose, anywhere under the root (an existing file can be linked).
 - **SyncKit remembers:** the remote file's content hash at the last sync, the app's mark of the local file
-  then (so whether it changed since), and the store's revision of the remote file then, kept only when it
-  names one version (`Strong`, or a `Hash`), never a weak tag. A pass first asks the store's `revision(path)`:
-  when it is the kept one and the last sync left both sides equal, the file is not read — local unchanged is
-  nothing, local changed is an upload `IfMatch(that revision)`, whose `Changed` makes the pass read the file.
-  Anything else (no revision, a weak one, another one) reads the file whole and tells versions apart by
-  content, since a weak tag can name two; uploads are then `IfMatch` the revision just read. The first pass
-  for a file after the engine starts, and after `sync_now`, always reads it whole, which covers a server whose
-  strong tag misses a change (a tag made of a one-second time and the size).
+  then (so whether it changed since), and the store's strong tag of the remote file then (never a weak one,
+  which can name two versions). When the last sync left both sides equal, the local file has not changed
+  and the store's `revision(path)` is the kept tag, a pass is `Nothing` without reading the file. Anything
+  else reads the file whole and tells versions apart by content; uploads are `IfMatch` the revision just
+  read. A local change is not uploaded on the tag alone: a strong tag made of a time to the second and the
+  size can miss another device's write, and the read is what catches it. For the same reason the first pass
+  for a file after the engine starts, and after `sync_now`, always reads it whole. A kept tag this version
+  cannot read is dropped, so the next pass reads the file.
 - **Decision**, at every pass:
 
   | Remote since the last sync | Local since the last sync | Action |

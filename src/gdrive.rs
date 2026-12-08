@@ -186,6 +186,11 @@ impl Store for GoogleDrive {
         Ok(())
     }
 
+    /// The listing names no revision, so nothing is asked for.
+    fn revision(&self, _path: &str) -> Result<Option<Revision>, StoreError> {
+        Ok(None)
+    }
+
     fn quota(&self) -> Result<Option<Quota>, StoreError> {
         let reply = self.get_url("https://www.googleapis.com/drive/v3/about?fields=storageQuota")?;
         let reply = self.login.expect(reply, &[200], "Google Drive space")?;

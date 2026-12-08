@@ -144,6 +144,11 @@ impl Store for OneDrive {
         }
     }
 
+    /// The listing names no revision, so nothing is asked for.
+    fn revision(&self, _path: &str) -> Result<Option<Revision>, StoreError> {
+        Ok(None)
+    }
+
     fn quota(&self) -> Result<Option<Quota>, StoreError> {
         let reply = self.login.send("GET", "https://graph.microsoft.com/v1.0/me/drive?$select=quota", None, &[])?;
         let reply = self.login.expect(reply, &[200], "OneDrive space")?;

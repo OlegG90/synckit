@@ -527,7 +527,8 @@ impl Engine {
         let file = (dataset.to_string(), store.id().to_string());
         let whole = !self.0.read_whole.lock().unwrap().contains(&file);
         let done = self.with_file(dataset, store.id(), |state| file::sync_file(store, path, state, hooks, whole));
-        if done.is_ok() {
+        // Only a pass that read whole counts: `sync_now` may have asked again meanwhile.
+        if whole && done.is_ok() {
             self.0.read_whole.lock().unwrap().insert(file);
         }
         done
@@ -566,8 +567,13 @@ impl Engine {
         let mut state = self.0.state.lock().unwrap();
         let kept = state.files.get(dataset).and_then(|stores| stores.get(store)).cloned().unwrap_or_default();
         if let Some(before) = before {
-            if (&file.hash, &file.mark, &file.revision) == (&before.hash, &before.mark, &before.revision) {
-                (file.hash, file.mark, file.revision) = (kept.hash.clone(), kept.mark.clone(), kept.revision.clone());
+            // A revision goes with the sync it names: one the pass only settled
+            // is kept while what it settled for is still there.
+            if (&file.hash, &file.mark) == (&before.hash, &before.mark) {
+                (file.hash, file.mark) = (kept.hash.clone(), kept.mark.clone());
+                if file.revision == before.revision || (&kept.hash, &kept.mark) != (&before.hash, &before.mark) {
+                    file.revision = kept.revision.clone();
+                }
             }
             if file.refused == before.refused {
                 file.refused = kept.refused.clone();
@@ -987,9 +993,6 @@ mod tests {
         let reads = store.reads();
         assert_eq!(engine.sync_file("notes", &store, "notes.dat", &local), Ok(Synced::Nothing));
         assert_eq!(store.reads(), reads, "the store's revision said enough");
-        *local.0.lock().unwrap() = b"b".to_vec();
-        assert_eq!(engine.sync_file("notes", &store, "notes.dat", &local), Ok(Synced::Uploaded));
-        assert_eq!((store.reads(), store.bytes("notes.dat").unwrap()), (reads, b"b".to_vec()), "uploaded unread");
         store.plant("notes.dat", b"c");
         assert_eq!(engine.sync_file("notes", &store, "notes.dat", &local), Ok(Synced::Downloaded), "another revision is read");
         let reads = store.reads();

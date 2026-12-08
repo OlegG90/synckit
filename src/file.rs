@@ -7,9 +7,10 @@
 //!
 //! The remote file is told apart by its content, not by its tag: a weak tag
 //! (Apache's for a file under a second old) can name two versions. Only when
-//! the store names the version last synced by a strong revision is the file
-//! not read at all. An upload is conditional on the revision the pass read,
-//! so another device's write in between is never overwritten.
+//! the store names the version last synced by a strong tag, and the local
+//! file did not change, is the file not read at all. An upload is conditional
+//! on the revision the pass read, so another device's write in between is
+//! never overwritten.
 
 use crate::error::{Kind, StoreError};
 use crate::store::{sha256_hex, Conditional, Precondition, Revision, Store};
@@ -38,10 +39,10 @@ pub(crate) struct FileState {
     /// for it to be checked again (`sync_now`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refused: Option<String>,
-    /// The store's revision of the remote file at the last sync, when it names
-    /// one version only (a strong tag, a content hash): a pass that finds it
-    /// unchanged reads nothing.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// The store's strong tag of the remote file at the last sync: a pass
+    /// that finds it unchanged, with the local file unchanged too, reads
+    /// nothing. A weak tag can name two versions, so it is never kept.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient_revision")]
     pub revision: Option<Revision>,
 }
 
@@ -53,12 +54,20 @@ impl FileState {
     }
 }
 
-/// A revision that names one version only; a weak tag can name two.
+/// A revision a pass may trust to skip a read: a strong tag. A weak one can
+/// name two versions, and a store that names files by their hash answers no
+/// revision without reading them.
 fn trusted(revision: Revision) -> Option<Revision> {
     match revision {
-        Revision::Weak(_) => None,
-        named => Some(named),
+        Revision::Strong(_) => Some(revision),
+        _ => None,
     }
+}
+
+/// Reads a kept revision, or none when this version does not know its kind:
+/// the next pass then reads the file, and nothing else of the state is lost.
+fn lenient_revision<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Revision>, D::Error> {
+    Ok(serde_json::from_value(Value::deserialize(d)?).ok())
 }
 
 /// The local file as the app reads it.
@@ -167,8 +176,9 @@ struct Remote {
 /// conditional writes is `Unsupported`.
 ///
 /// Unless `whole` is asked for, a pass that finds the store's revision of the
-/// file the one last synced reads nothing: it does nothing, or uploads the
-/// local change against that revision.
+/// file the one last synced, and the local file unchanged, reads nothing. A
+/// local change is uploaded only after a read: a strong tag made of a time to
+/// the second and the size can miss another device's write.
 pub(crate) fn sync_file(store: &dyn Store, path: &str, state: &mut FileState, hooks: &dyn FileHooks, whole: bool) -> Result<Synced, StoreError> {
     conditional(store)?;
     if !whole {
@@ -226,23 +236,17 @@ fn conditional(store: &dyn Store) -> Result<(), StoreError> {
     Ok(())
 }
 
-/// A pass without reading the remote file, when the store says it is still
-/// the version last synced; `None` when the pass must read it.
-fn unchanged(store: &dyn Store, path: &str, state: &mut FileState, hooks: &dyn FileHooks) -> Result<Option<Synced>, StoreError> {
-    let (Some(kept), Some(mark), None) = (state.revision.clone(), state.mark.clone(), &state.refused) else {
+/// `Nothing` without reading the remote file, when the store says it is still
+/// the version last synced and the local file did not change either; `None`
+/// when the pass must read it.
+fn unchanged(store: &dyn Store, path: &str, state: &FileState, hooks: &dyn FileHooks) -> Result<Option<Synced>, StoreError> {
+    let (Some(kept), Some(mark), None) = (&state.revision, &state.mark, &state.refused) else {
         return Ok(None);
     };
-    if store.revision(path)? != Some(kept.clone()) {
+    if hooks.local_changed_since(mark) || store.revision(path)?.as_ref() != Some(kept) {
         return Ok(None);
     }
-    if !hooks.local_changed_since(&mark) {
-        return Ok(Some(Synced::Nothing));
-    }
-    match upload(store, path, state, hooks, Precondition::IfMatch(kept)) {
-        // Another device wrote meanwhile: the pass reads it.
-        Err(e) if e.kind == Kind::Changed => Ok(None),
-        done => done.map(Some),
-    }
+    Ok(Some(Synced::Nothing))
 }
 
 /// The remote file, or `None` when the store has no such file.
@@ -657,22 +661,19 @@ b");
         let (store, app, mut state) = linked(b"a");
         let reads = store.reads();
         assert_eq!(sync_file(&store, PATH, &mut state, &app, false), Ok(Synced::Nothing));
-        app.save(b"a\nb");
-        assert_eq!(sync_file(&store, PATH, &mut state, &app, false), Ok(Synced::Uploaded));
         assert_eq!(store.reads(), reads, "nothing read");
         assert_eq!(sync_file(&store, PATH, &mut state, &app, true), Ok(Synced::Nothing));
         assert_eq!(store.reads(), reads + 1, "whole when asked");
+        app.save(b"a\nb");
+        assert_eq!(sync_file(&store, PATH, &mut state, &app, false), Ok(Synced::Uploaded));
+        assert_eq!(store.reads(), reads + 2, "a local change is uploaded after a read");
     }
 
     #[test]
-    fn a_write_between_the_revision_and_the_upload_is_read_and_merged() {
-        let (store, app, mut state) = linked(b"a");
-        let store = Rc::new(store);
-        app.save(b"a\nb");
-        let other = store.clone();
-        app.meanwhile.replace(Some(Box::new(move || other.plant(PATH, b"a\nd"))));
-        assert_eq!(sync_file(&*store, PATH, &mut state, &app, false), Ok(Synced::Merged(serde_json::json!({ "lines": 3 }))));
-        assert_eq!(store.bytes(PATH).unwrap(), b"a\nb\nd");
+    fn a_revision_this_version_does_not_know_costs_only_the_skip() {
+        let json = serde_json::json!({ "hash": "ab", "mark": "7", "revision": { "later": "x" } });
+        let state: FileState = serde_json::from_value(json).unwrap();
+        assert_eq!((state.hash.as_deref(), state.mark.as_deref(), state.revision), (Some("ab"), Some("7"), None));
     }
 
     #[test]
