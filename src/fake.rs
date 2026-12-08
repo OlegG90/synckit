@@ -167,6 +167,10 @@ impl Store for FakeStore {
         Ok(entries)
     }
 
+    fn revision(&self, path: &str) -> Result<Option<Revision>, StoreError> {
+        Ok(self.state().files.get(path).map(|(_, revision)| tag(*revision)))
+    }
+
     fn get(&self, path: &str) -> Result<(Vec<u8>, Revision), StoreError> {
         let mut state = self.state();
         state.fault(Op::Get)?;

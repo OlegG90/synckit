@@ -2,12 +2,9 @@
 //! underneath. Paths are relative to the store's root, with `/` between parts.
 
 use crate::error::StoreError;
-use serde::{Deserialize, Serialize};
 
-/// What a store says identifies a version of a file. Class A keeps one in
-/// `synckit.json` by its variant's name, so the names are kept.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+/// What a store says identifies a version of a file.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Revision {
     /// A tag the store compares strongly: an ETag, Dropbox's `rev`, Drive's `version`.
     Strong(String),
@@ -115,12 +112,10 @@ pub trait Store: Send + Sync {
     fn quota(&self) -> Result<Option<Quota>, StoreError>;
     /// The revision of the file at `path` as the store names it now, without
     /// reading the file; `None` when the store cannot say, or there is no such
-    /// file. By default, the revision its folder's listing gives; a listing
-    /// that fails says nothing, and the file is read instead.
+    /// file. By default the store cannot say, and the file is read.
     fn revision(&self, path: &str) -> Result<Option<Revision>, StoreError> {
-        let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
-        let listed = self.list(dir).unwrap_or_default();
-        Ok(listed.into_iter().find(|entry| entry.name == name).and_then(|entry| entry.revision))
+        let _ = path;
+        Ok(None)
     }
 }
 

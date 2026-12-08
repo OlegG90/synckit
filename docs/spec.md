@@ -301,8 +301,8 @@ For data that is one file with a format-defined merge (KDBX).
   else reads the file whole and tells versions apart by content; uploads are `IfMatch` the revision just
   read. A local change is not uploaded on the tag alone: a strong tag made of a time to the second and the
   size can miss another device's write, and the read is what catches it. For the same reason the first pass
-  for a file after the engine starts, and after `sync_now`, always reads it whole. A kept tag this version
-  cannot read is dropped, so the next pass reads the file.
+  for a file after the engine starts, and after `sync_now`, always reads it whole: the tag is kept in memory
+  only, never in `synckit.json`, and `sync_now` forgets it.
 - **Decision**, at every pass:
 
   | Remote since the last sync | Local since the last sync | Action |

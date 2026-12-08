@@ -360,10 +360,6 @@ struct Inner {
     stores: Mutex<HashMap<String, StoreState>>,
     /// Datasets to compare on the next round.
     reconcile: Mutex<HashSet<String>>,
-    /// The class A files (dataset, store) a pass read whole since the start
-    /// or the last `sync_now`: until then, a pass never trusts the store's
-    /// revision alone.
-    read_whole: Mutex<HashSet<(String, String)>>,
     /// The jobs a round is running now: the worker's round and one the app
     /// runs itself never take the same work, and never wait for each other.
     running: Mutex<Vec<Job>>,
@@ -412,7 +408,6 @@ impl Engine {
             state: Mutex::new(state),
             stores: Mutex::new(stores),
             reconcile: Mutex::new(reconcile),
-            read_whole: Mutex::new(HashSet::new()),
             running: Mutex::new(Vec::new()),
             woken: Mutex::new(false),
             bell: Condvar::new(),
@@ -499,8 +494,7 @@ impl Engine {
         self.0.reconcile.lock().unwrap().extend(self.0.datasets.iter().map(|d| d.name.to_string()));
         self.0.stores.lock().unwrap().retain(|_, state| !blocks(state));
         self.keep_blocks();
-        self.forget_refusals();
-        self.0.read_whole.lock().unwrap().clear();
+        self.check_files_again();
         self.update_logged(|outbox| outbox.iter_mut().for_each(|p| p.not_before = 0));
         self.wake();
     }
@@ -524,14 +518,10 @@ impl Engine {
     /// The first pass after the start or `sync_now` reads the remote file
     /// whole; later ones skip reading it while the store names it unchanged.
     pub fn sync_file(&self, dataset: &str, store: &dyn Store, path: &str, hooks: &dyn FileHooks) -> Result<Synced, StoreError> {
-        let file = (dataset.to_string(), store.id().to_string());
-        let whole = !self.0.read_whole.lock().unwrap().contains(&file);
-        let done = self.with_file(dataset, store.id(), |state| file::sync_file(store, path, state, hooks, whole));
-        // Only a pass that read whole counts: `sync_now` may have asked again meanwhile.
-        if whole && done.is_ok() {
-            self.0.read_whole.lock().unwrap().insert(file);
-        }
-        done
+        self.with_file(dataset, store.id(), |state| match file::unchanged(store, path, state, hooks)? {
+            true => Ok(Synced::Nothing),
+            false => file::sync_file(store, path, state, hooks),
+        })
     }
 
     /// Links a class A dataset's file at `path` in `store` with the local one
@@ -571,7 +561,8 @@ impl Engine {
             // is kept while what it settled for is still there.
             if (&file.hash, &file.mark) == (&before.hash, &before.mark) {
                 (file.hash, file.mark) = (kept.hash.clone(), kept.mark.clone());
-                if file.revision == before.revision || (&kept.hash, &kept.mark) != (&before.hash, &before.mark) {
+                let settled = file.revision != before.revision && (&kept.hash, &kept.mark) == (&before.hash, &before.mark);
+                if !settled {
                     file.revision = kept.revision.clone();
                 }
             }
@@ -582,17 +573,23 @@ impl Engine {
         if kept == file {
             return;
         }
+        // The revision is not saved: a change to it alone writes nothing.
+        let saved = (&kept.hash, &kept.mark, &kept.refused) != (&file.hash, &file.mark, &file.refused);
         state.files.entry(dataset.to_string()).or_default().insert(store.to_string(), file);
         forget_empty(&mut state.files);
-        self.save_logged(&state);
+        if saved {
+            self.save_logged(&state);
+        }
     }
 
-    /// Forgets which remote files of class A the app's `verify` refused, so
-    /// each is checked again: the person may have given what it needed.
-    fn forget_refusals(&self) {
+    /// Has every class A file read whole on its next pass, and each remote
+    /// file the app's `verify` refused checked again: the person may have
+    /// given what it needed.
+    fn check_files_again(&self) {
         let mut state = self.0.state.lock().unwrap();
         let mut forgot = false;
         for file in state.files.values_mut().flat_map(|stores| stores.values_mut()) {
+            file.revision = None;
             forgot |= file.refused.take().is_some();
         }
         if forgot {

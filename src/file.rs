@@ -41,8 +41,9 @@ pub(crate) struct FileState {
     pub refused: Option<String>,
     /// The store's strong tag of the remote file at the last sync: a pass
     /// that finds it unchanged, with the local file unchanged too, reads
-    /// nothing. A weak tag can name two versions, so it is never kept.
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient_revision")]
+    /// nothing. A weak tag can name two versions, so it is never kept. It
+    /// lives in memory only: the first pass after a start reads the file.
+    #[serde(skip)]
     pub revision: Option<Revision>,
 }
 
@@ -62,12 +63,6 @@ fn trusted(revision: Revision) -> Option<Revision> {
         Revision::Strong(_) => Some(revision),
         _ => None,
     }
-}
-
-/// Reads a kept revision, or none when this version does not know its kind:
-/// the next pass then reads the file, and nothing else of the state is lost.
-fn lenient_revision<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Revision>, D::Error> {
-    Ok(serde_json::from_value(Value::deserialize(d)?).ok())
 }
 
 /// The local file as the app reads it.
@@ -174,18 +169,8 @@ struct Remote {
 /// A remote file `verify` refuses fails as `Data`, now and on every pass until
 /// it changes or the person asks for it to be checked again. A store without
 /// conditional writes is `Unsupported`.
-///
-/// Unless `whole` is asked for, a pass that finds the store's revision of the
-/// file the one last synced, and the local file unchanged, reads nothing. A
-/// local change is uploaded only after a read: a strong tag made of a time to
-/// the second and the size can miss another device's write.
-pub(crate) fn sync_file(store: &dyn Store, path: &str, state: &mut FileState, hooks: &dyn FileHooks, whole: bool) -> Result<Synced, StoreError> {
+pub(crate) fn sync_file(store: &dyn Store, path: &str, state: &mut FileState, hooks: &dyn FileHooks) -> Result<Synced, StoreError> {
     conditional(store)?;
-    if !whole {
-        if let Some(done) = unchanged(store, path, state, hooks)? {
-            return Ok(done);
-        }
-    }
     for _ in 0..MAX_TURNS {
         match turn(store, path, state, hooks) {
             Err(e) if e.kind == Kind::Changed => continue,
@@ -221,7 +206,7 @@ pub(crate) fn link_file(store: &dyn Store, path: &str, state: &mut FileState, ho
         }
         Link::Merge => match merge(store, path, state, hooks, remote) {
             // Linked by now: the next turns are a pass's.
-            Err(e) if e.kind == Kind::Changed => sync_file(store, path, state, hooks, true),
+            Err(e) if e.kind == Kind::Changed => sync_file(store, path, state, hooks),
             merged => merged,
         },
     }
@@ -236,17 +221,16 @@ fn conditional(store: &dyn Store) -> Result<(), StoreError> {
     Ok(())
 }
 
-/// `Nothing` without reading the remote file, when the store says it is still
-/// the version last synced and the local file did not change either; `None`
-/// when the pass must read it.
-fn unchanged(store: &dyn Store, path: &str, state: &FileState, hooks: &dyn FileHooks) -> Result<Option<Synced>, StoreError> {
+/// Whether a pass has nothing to do without reading the remote file: the
+/// store names it by the strong tag of the last sync, and the local file did
+/// not change either. A local change is uploaded only after a read: a strong
+/// tag made of a time to the second and the size can miss another device's
+/// write.
+pub(crate) fn unchanged(store: &dyn Store, path: &str, state: &FileState, hooks: &dyn FileHooks) -> Result<bool, StoreError> {
     let (Some(kept), Some(mark), None) = (&state.revision, &state.mark, &state.refused) else {
-        return Ok(None);
+        return Ok(false);
     };
-    if hooks.local_changed_since(mark) || store.revision(path)?.as_ref() != Some(kept) {
-        return Ok(None);
-    }
-    Ok(Some(Synced::Nothing))
+    Ok(!hooks.local_changed_since(mark) && store.revision(path)?.as_ref() == Some(kept))
 }
 
 /// The remote file, or `None` when the store has no such file.
@@ -450,7 +434,7 @@ mod tests {
     /// A linked file: the store and the app both hold `bytes`.
     fn linked(bytes: &[u8]) -> (FakeStore, App, FileState) {
         let (store, app, mut state) = unlinked(bytes, None);
-        assert_eq!(sync_file(&store, PATH, &mut state, &app, false), Ok(Synced::Uploaded));
+        assert_eq!(sync_file(&store, PATH, &mut state, &app), Ok(Synced::Uploaded));
         (store, app, state)
     }
 
@@ -468,7 +452,7 @@ mod tests {
         let (store, app, mut state) = linked(b"a");
         assert_eq!(store.bytes(PATH).unwrap(), b"a");
         assert!(state.hash.is_some() && state.mark.is_some());
-        assert_eq!(sync_file(&store, PATH, &mut state, &app, false), Ok(Synced::Nothing));
+        assert_eq!(sync_file(&store, PATH, &mut state, &app), Ok(Synced::Nothing));
         assert_eq!(store.writes().len(), 1);
     }
 
@@ -477,20 +461,20 @@ mod tests {
         let (store, app, mut state) = linked(b"a");
         app.locked.set(true);
         app.save(b"a\nb");
-        assert_eq!(sync_file(&store, PATH, &mut state, &app, false), Ok(Synced::Uploaded), "a locked app still uploads");
+        assert_eq!(sync_file(&store, PATH, &mut state, &app), Ok(Synced::Uploaded), "a locked app still uploads");
         assert_eq!(store.bytes(PATH).unwrap(), b"a\nb");
         assert_eq!(app.merges.get(), 0);
-        assert_eq!(sync_file(&store, PATH, &mut state, &app, false), Ok(Synced::Nothing));
+        assert_eq!(sync_file(&store, PATH, &mut state, &app), Ok(Synced::Nothing));
     }
 
     #[test]
     fn a_remote_change_is_verified_and_downloaded() {
         let (store, app, mut state) = linked(b"a");
         store.plant(PATH, b"a\nc");
-        assert_eq!(sync_file(&store, PATH, &mut state, &app, false), Ok(Synced::Downloaded));
+        assert_eq!(sync_file(&store, PATH, &mut state, &app), Ok(Synced::Downloaded));
         assert_eq!(app.local(), b"a\nc");
         assert_eq!(app.verified.get(), 1);
-        assert_eq!(sync_file(&store, PATH, &mut state, &app, false), Ok(Synced::Nothing), "the download is not taken for a local change");
+        assert_eq!(sync_file(&store, PATH, &mut state, &app), Ok(Synced::Nothing), "the download is not taken for a local change");
     }
 
     #[test]
@@ -498,10 +482,10 @@ mod tests {
         let (store, app, mut state) = linked(b"a");
         store.plant(PATH, b"a\nc");
         app.save(b"a\nb");
-        assert_eq!(sync_file(&store, PATH, &mut state, &app, false), Ok(Synced::Merged(serde_json::json!({ "lines": 3 }))));
+        assert_eq!(sync_file(&store, PATH, &mut state, &app), Ok(Synced::Merged(serde_json::json!({ "lines": 3 }))));
         assert_eq!(app.local(), b"a\nb\nc");
         assert_eq!(store.bytes(PATH).unwrap(), b"a\nb\nc");
-        assert_eq!(sync_file(&store, PATH, &mut state, &app, false), Ok(Synced::Nothing));
+        assert_eq!(sync_file(&store, PATH, &mut state, &app), Ok(Synced::Nothing));
     }
 
     #[test]
@@ -511,7 +495,7 @@ mod tests {
         app.save(b"a\nb");
         let other = store.clone();
         app.meanwhile.replace(Some(Box::new(move || other.plant(PATH, b"a\nd"))));
-        assert_eq!(sync_file(&*store, PATH, &mut state, &app, false), Ok(Synced::Merged(serde_json::json!({ "lines": 3 }))));
+        assert_eq!(sync_file(&*store, PATH, &mut state, &app), Ok(Synced::Merged(serde_json::json!({ "lines": 3 }))));
         assert_eq!(store.bytes(PATH).unwrap(), b"a\nb\nd", "nothing of the other device's write is lost");
         assert_eq!(app.local(), b"a\nb\nd");
     }
@@ -520,15 +504,15 @@ mod tests {
     fn a_refused_remote_file_is_never_taken_or_written_over_until_it_changes() {
         let (store, app, mut state) = linked(b"a");
         store.plant(PATH, b"bad file");
-        assert_eq!(sync_file(&store, PATH, &mut state, &app, false).unwrap_err().kind, Kind::Data);
+        assert_eq!(sync_file(&store, PATH, &mut state, &app).unwrap_err().kind, Kind::Data);
         assert!(state.refused.is_some());
         app.save(b"a\nb");
-        assert_eq!(sync_file(&store, PATH, &mut state, &app, false).unwrap_err().kind, Kind::Data);
+        assert_eq!(sync_file(&store, PATH, &mut state, &app).unwrap_err().kind, Kind::Data);
         assert_eq!(app.verified.get(), 1, "not checked again");
         assert_eq!(store.bytes(PATH).unwrap(), b"bad file", "never written over");
         assert_eq!(app.local(), b"a\nb");
         store.plant(PATH, b"a\nc");
-        assert_eq!(sync_file(&store, PATH, &mut state, &app, false), Ok(Synced::Merged(serde_json::json!({ "lines": 3 }))));
+        assert_eq!(sync_file(&store, PATH, &mut state, &app), Ok(Synced::Merged(serde_json::json!({ "lines": 3 }))));
         assert_eq!(state.refused, None);
     }
 
@@ -538,9 +522,9 @@ mod tests {
         store.plant(PATH, b"a\nc");
         app.cannot_check.set(true);
         let before = state.clone();
-        assert_eq!(sync_file(&store, PATH, &mut state, &app, false), Ok(Synced::Deferred), "a download");
+        assert_eq!(sync_file(&store, PATH, &mut state, &app), Ok(Synced::Deferred), "a download");
         app.save(b"a\nb");
-        assert_eq!(sync_file(&store, PATH, &mut state, &app, false), Ok(Synced::Deferred), "a merge");
+        assert_eq!(sync_file(&store, PATH, &mut state, &app), Ok(Synced::Deferred), "a merge");
         assert_eq!(state, before, "nothing recorded against the file");
         assert_eq!(app.local(), b"a\nb");
         let (unlinked_store, unlinked_app, mut unlinked_state) = unlinked(b"a", Some(b"c"));
@@ -550,7 +534,7 @@ mod tests {
         }
         assert_eq!(unlinked_app.local(), b"a");
         app.cannot_check.set(false);
-        assert!(matches!(sync_file(&store, PATH, &mut state, &app, false), Ok(Synced::Merged(_))));
+        assert!(matches!(sync_file(&store, PATH, &mut state, &app), Ok(Synced::Merged(_))));
     }
 
     #[test]
@@ -560,11 +544,11 @@ mod tests {
         app.save(b"a\nb");
         app.locked.set(true);
         let before = state.clone();
-        assert_eq!(sync_file(&store, PATH, &mut state, &app, false), Ok(Synced::Deferred));
+        assert_eq!(sync_file(&store, PATH, &mut state, &app), Ok(Synced::Deferred));
         assert_eq!(state, before);
         assert_eq!((app.local(), store.bytes(PATH).unwrap()), (b"a\nb".to_vec(), b"a\nc".to_vec()));
         app.locked.set(false);
-        assert!(matches!(sync_file(&store, PATH, &mut state, &app, false), Ok(Synced::Merged(_))));
+        assert!(matches!(sync_file(&store, PATH, &mut state, &app), Ok(Synced::Merged(_))));
     }
 
     #[test]
@@ -573,10 +557,10 @@ mod tests {
         store.plant(PATH, b"a\nc");
         app.save(b"a\nb");
         store.fail(Op::Put, Kind::Offline);
-        assert_eq!(sync_file(&store, PATH, &mut state, &app, false).unwrap_err().kind, Kind::Offline);
+        assert_eq!(sync_file(&store, PATH, &mut state, &app).unwrap_err().kind, Kind::Offline);
         assert_eq!(app.local(), b"a\nb\nc", "the merge is saved");
         assert_eq!(state.mark, None, "the local file holds what the store lacks");
-        assert_eq!(sync_file(&store, PATH, &mut state, &app, false), Ok(Synced::Uploaded));
+        assert_eq!(sync_file(&store, PATH, &mut state, &app), Ok(Synced::Uploaded));
         assert_eq!(store.bytes(PATH).unwrap(), b"a\nb\nc");
         assert_eq!(app.merges.get(), 1);
     }
@@ -585,18 +569,18 @@ mod tests {
     fn linking_to_a_different_file_is_the_persons_choice() {
         for (how, local, remote) in [(Link::KeepLocal, "a", "a"), (Link::UseRemote, "c", "c"), (Link::Merge, "a\nc", "a\nc")] {
             let (store, app, mut state) = unlinked(b"a", Some(b"c"));
-            assert_eq!(sync_file(&store, PATH, &mut state, &app, false), Ok(Synced::Differs), "{how:?}");
+            assert_eq!(sync_file(&store, PATH, &mut state, &app), Ok(Synced::Differs), "{how:?}");
             assert_eq!(state, FileState::default());
             link_file(&store, PATH, &mut state, &app, how).unwrap();
             assert_eq!((app.local(), store.bytes(PATH).unwrap()), (local.as_bytes().to_vec(), remote.as_bytes().to_vec()), "{how:?}");
-            assert_eq!(sync_file(&store, PATH, &mut state, &app, false), Ok(Synced::Nothing), "{how:?}");
+            assert_eq!(sync_file(&store, PATH, &mut state, &app), Ok(Synced::Nothing), "{how:?}");
         }
     }
 
     #[test]
     fn equal_files_link_by_themselves() {
         let (store, app, mut state) = unlinked(b"a", Some(b"a"));
-        assert_eq!(sync_file(&store, PATH, &mut state, &app, false), Ok(Synced::Nothing));
+        assert_eq!(sync_file(&store, PATH, &mut state, &app), Ok(Synced::Nothing));
         assert!(state.hash.is_some());
         assert!(store.writes().is_empty());
     }
@@ -604,7 +588,7 @@ mod tests {
     #[test]
     fn keeping_the_local_file_never_overwrites_a_write_the_person_did_not_see() {
         let (store, app, mut state) = unlinked(b"a", Some(b"c"));
-        assert_eq!(sync_file(&store, PATH, &mut state, &app, false), Ok(Synced::Differs));
+        assert_eq!(sync_file(&store, PATH, &mut state, &app), Ok(Synced::Differs));
         let store = Rc::new(store);
         let other = store.clone();
         app.meanwhile.replace(Some(Box::new(move || other.plant(PATH, b"d"))));
@@ -616,7 +600,7 @@ mod tests {
     fn a_remote_file_that_is_gone_is_the_persons_question() {
         let (store, app, mut state) = linked(b"a");
         store.delete(PATH, Precondition::None).unwrap();
-        assert_eq!(sync_file(&store, PATH, &mut state, &app, false), Ok(Synced::Missing));
+        assert_eq!(sync_file(&store, PATH, &mut state, &app), Ok(Synced::Missing));
         assert_eq!(link_file(&store, PATH, &mut state, &app, Link::UseRemote).unwrap_err().kind, Kind::NotFound);
         assert_eq!(link_file(&store, PATH, &mut state, &app, Link::KeepLocal), Ok(Synced::Uploaded));
         assert_eq!(store.bytes(PATH).unwrap(), b"a");
@@ -626,18 +610,18 @@ mod tests {
     fn a_weak_tag_right_after_a_write_is_the_same_file() {
         let (store, app, mut state) = unlinked(b"a", None);
         store.weak_tags_after_writes();
-        assert_eq!(sync_file(&store, PATH, &mut state, &app, false), Ok(Synced::Uploaded));
-        assert_eq!(sync_file(&store, PATH, &mut state, &app, false), Ok(Synced::Nothing), "not taken for another device's write");
+        assert_eq!(sync_file(&store, PATH, &mut state, &app), Ok(Synced::Uploaded));
+        assert_eq!(sync_file(&store, PATH, &mut state, &app), Ok(Synced::Nothing), "not taken for another device's write");
         app.save(b"a
 b");
-        assert_eq!(sync_file(&store, PATH, &mut state, &app, false), Ok(Synced::Uploaded));
+        assert_eq!(sync_file(&store, PATH, &mut state, &app), Ok(Synced::Uploaded));
     }
 
     #[test]
     fn a_store_without_conditions_cannot_hold_the_file() {
         let (store, app, mut state) = unlinked(b"a", Some(b"a"));
         store.without_conditions();
-        assert_eq!(sync_file(&store, PATH, &mut state, &app, false).unwrap_err().kind, Kind::Unsupported);
+        assert_eq!(sync_file(&store, PATH, &mut state, &app).unwrap_err().kind, Kind::Unsupported);
         assert_eq!(state, FileState::default(), "not even equal files are linked");
     }
 
@@ -646,12 +630,12 @@ b");
         let (store, app, mut state) = linked(b"a");
         store.plant(PATH, b"a\nc");
         app.saved_meanwhile.replace(Some(b"a\nb".to_vec()));
-        assert_eq!(sync_file(&store, PATH, &mut state, &app, false), Ok(Synced::Merged(serde_json::json!({ "lines": 3 }))), "the save is merged instead");
+        assert_eq!(sync_file(&store, PATH, &mut state, &app), Ok(Synced::Merged(serde_json::json!({ "lines": 3 }))), "the save is merged instead");
         assert_eq!((app.local(), store.bytes(PATH).unwrap()), (b"a\nb\nc".to_vec(), b"a\nb\nc".to_vec()));
         store.plant(PATH, b"a\nb\nc\nd");
         app.save(b"a\nb\nc\ne");
         app.saved_meanwhile.replace(Some(b"a\nb\nc\ne\nf".to_vec()));
-        assert_eq!(sync_file(&store, PATH, &mut state, &app, false), Ok(Synced::Merged(serde_json::json!({ "lines": 6 }))));
+        assert_eq!(sync_file(&store, PATH, &mut state, &app), Ok(Synced::Merged(serde_json::json!({ "lines": 6 }))));
         assert_eq!(app.local(), b"a\nb\nc\nd\ne\nf", "the save during the merge is merged in the next turn");
         assert_eq!(store.bytes(PATH).unwrap(), app.local());
     }
@@ -659,40 +643,37 @@ b");
     #[test]
     fn a_file_the_store_names_unchanged_is_not_read() {
         let (store, app, mut state) = linked(b"a");
-        let reads = store.reads();
-        assert_eq!(sync_file(&store, PATH, &mut state, &app, false), Ok(Synced::Nothing));
-        assert_eq!(store.reads(), reads, "nothing read");
-        assert_eq!(sync_file(&store, PATH, &mut state, &app, true), Ok(Synced::Nothing));
-        assert_eq!(store.reads(), reads + 1, "whole when asked");
+        assert_eq!(unchanged(&store, PATH, &state, &app), Ok(true));
         app.save(b"a\nb");
-        assert_eq!(sync_file(&store, PATH, &mut state, &app, false), Ok(Synced::Uploaded));
-        assert_eq!(store.reads(), reads + 2, "a local change is uploaded after a read");
+        assert_eq!(unchanged(&store, PATH, &state, &app), Ok(false), "a local change is uploaded after a read");
+        assert_eq!(sync_file(&store, PATH, &mut state, &app), Ok(Synced::Uploaded));
+        store.plant(PATH, b"a\nb\nc");
+        assert_eq!(unchanged(&store, PATH, &state, &app), Ok(false), "another revision is read");
     }
 
     #[test]
-    fn a_revision_this_version_does_not_know_costs_only_the_skip() {
-        let json = serde_json::json!({ "hash": "ab", "mark": "7", "revision": { "later": "x" } });
-        let state: FileState = serde_json::from_value(json).unwrap();
-        assert_eq!((state.hash.as_deref(), state.mark.as_deref(), state.revision), (Some("ab"), Some("7"), None));
+    fn the_revision_is_never_saved() {
+        let state = FileState { hash: Some("ab".into()), mark: Some("7".into()), refused: None, revision: Some(Revision::Strong("\"1\"".into())) };
+        assert_eq!(serde_json::to_value(&state).unwrap(), serde_json::json!({ "hash": "ab", "mark": "7" }));
     }
 
     #[test]
     fn a_weak_tag_is_never_trusted_to_skip_a_read() {
         let (store, app, mut state) = unlinked(b"a", None);
         store.weak_tags_after_writes();
-        assert_eq!(sync_file(&store, PATH, &mut state, &app, false), Ok(Synced::Uploaded));
+        assert_eq!(sync_file(&store, PATH, &mut state, &app), Ok(Synced::Uploaded));
         assert_eq!(state.revision, None);
-        let reads = store.reads();
-        assert_eq!(sync_file(&store, PATH, &mut state, &app, false), Ok(Synced::Nothing));
-        assert_eq!(store.reads(), reads + 1, "read, and its settled tag kept");
-        assert!(matches!(state.revision, Some(Revision::Strong(_))));
+        assert_eq!(unchanged(&store, PATH, &state, &app), Ok(false));
+        assert_eq!(sync_file(&store, PATH, &mut state, &app), Ok(Synced::Nothing));
+        assert!(matches!(state.revision, Some(Revision::Strong(_))), "the settled tag is kept");
+        assert_eq!(unchanged(&store, PATH, &state, &app), Ok(true));
     }
 
     #[test]
     fn the_state_keeps_its_shape() {
-        let state = FileState { hash: Some("ab".into()), mark: Some("7".into()), refused: Some("cd".into()), revision: Some(Revision::Strong("\"1\"".into())) };
+        let state = FileState { hash: Some("ab".into()), mark: Some("7".into()), refused: Some("cd".into()), revision: None };
         let json = serde_json::to_value(&state).unwrap();
-        assert_eq!(json, serde_json::json!({ "hash": "ab", "mark": "7", "refused": "cd", "revision": { "strong": "\"1\"" } }));
+        assert_eq!(json, serde_json::json!({ "hash": "ab", "mark": "7", "refused": "cd" }));
         assert_eq!(serde_json::from_value::<FileState>(json).unwrap(), state);
         assert_eq!(serde_json::to_value(FileState::default()).unwrap(), serde_json::json!({}));
     }
