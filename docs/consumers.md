@@ -6,8 +6,8 @@ updates its row in the same PR that does it here, or in a follow-up PR right aft
 
 | App | Repository | Tag | Features | Adoption step (spec §10) |
 |---|---|---|---|---|
-| Book Reader | [OlegG90/book-reader](https://github.com/OlegG90/book-reader) | v0.2.1 | `webdav`, `folder`, `dropbox`, `gdrive`, `onedrive` (behind the app's own `sync` feature) | 2 — done |
-| PswManager | [OlegG90/pswmanager](https://github.com/OlegG90/pswmanager) | — | — | 3 — next: WebDAV and a folder, class A |
+| Book Reader | [OlegG90/book-reader](https://github.com/OlegG90/book-reader) | v0.4.0 | `webdav`, `folder`, `dropbox`, `gdrive`, `onedrive` (behind the app's own `sync` feature) | 2 — done |
+| PswManager | [OlegG90/pswmanager](https://github.com/OlegG90/pswmanager) | v0.4.0 | `folder`, `webdav` (`default-features = false`) | 3 — done; 4 (its clouds) not started |
 
 ## Book Reader
 
@@ -15,18 +15,31 @@ updates its row in the same PR that does it here, or in a follow-up PR right aft
   `sync_cmds/devices.rs`, `sync_error.rs`.
 - **Datasets:** positions (class B), books and catalogs (class C, with `reconcile_every`), book files
   (class D, `wifi_only`).
-- **API it relies on:** `Store`, `StoreError` and `Kind`, `Job`, `Action`, `Dataset`, `Layout`,
-  `Format`, `Register`, `Member`, `Revision`, `Precondition`, `Quota`; the class B / C helpers (`registers`,
-  `members`, `record_member`, `own_members`, `write_own`, `last_written`, `forget_registers`,
-  `forget_members`, `tidy_removals`, `KEEP_MS`); `Platform`, `Network`, `StoreState`; the stores `WebDav`,
-  `Folder`, `Cloud`, `OneDrive` with `Login`, `Secret`, `Redirect`, `CloudSetup`.
+- **API it relies on:** `Store`, `StoreError` and `Kind` (`Kind::Forbidden` is an HTTP failure to it,
+  so the login stays), `Job`, `Action`, `Dataset`, `Layout`, `Format`, `Register`, `Member`, `Revision`,
+  `Precondition`, `Quota`; the class B / C helpers (`registers`, `members`, `record_member`, `own_members`,
+  `write_own`, `last_written`, `forget_registers`, `forget_members`, `tidy_removals`, `KEEP_MS`);
+  `Platform`, `Network`, `StoreState`; the stores `WebDav`, `Folder`, `Cloud`, `OneDrive` with `Login`,
+  `Secret`, `Redirect`, `CloudSetup`.
 - **Own store outside SyncKit:** KOSync's client; to the engine it is one more store id.
 - **Contract:** its released layouts in stores and its credential keys (spec §6.5, §7.2).
 
 ## PswManager
 
-- **Today:** its own sync in `crates/core`, one remote file per database.
-- **Planned (step 3):** WebDAV and a folder through SyncKit; class A with the KeePass merge as the app's
-  hook. A database synced with a cloud keeps the app's code until step 4.
+- **Through SyncKit (step 3):** a database in a folder or on a WebDAV server syncs as class A
+  (`Engine::sync_file`, `link_file`, `forget_file` with `FileHooks`); the KeePass merge, key handling and
+  the backup of the remote copy (`.remote.bak`) are the app's hooks.
+- **How it runs the engine:** one `Engine` per data folder in the process, shared by the window and
+  Android's background upload. The app runs each pass itself, so its `Handler` queues no jobs and
+  declares no `Dataset`s. One dataset per database, named from the working copy's path and the location.
+- **Migration:** existing links move over by the app answering `Differs` / `Missing` with a `Link` chosen
+  from its own old sync state.
+- **API it relies on:** `Engine::sync_file` / `link_file` / `forget_file`, `FileHooks`, `Link`,
+  `Verdict`, `Store::revision`, `Store`, `StoreError` and `Kind` (`Kind::Forbidden`); the stores
+  `WebDav` and `Folder`.
+- **Still its own (step 4):** a database synced with a cloud, and Android's documents.
+- **Requests met in v0.4.1, not yet taken:** [#35](https://github.com/OlegG90/synckit/issues/35),
+  [#36](https://github.com/OlegG90/synckit/issues/36); the app keeps its workarounds until it moves to
+  that tag.
 - **What SyncKit must not assume:** that every change fans out to every store (one store per database),
   or that the app can always read its data (a locked database answers `Defer`).
