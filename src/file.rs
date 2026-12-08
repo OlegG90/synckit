@@ -117,9 +117,7 @@ pub trait FileHooks {
     /// of the version it saved. `None`, saving nothing, when the person
     /// changed the file since: the pass decides again. The app may save other
     /// bytes than it was given (re-encoded, with changes it held in memory):
-    /// the pass reads the local file back and uploads what was saved. The
-    /// mark it gives is the one `read_local` gives for that version; one that
-    /// differs reads as the person's save, which only the next pass uploads.
+    /// the pass reads the local file back and uploads what is there.
     fn replace_local(&self, bytes: &[u8], mark: &str) -> Result<Option<String>, String>;
 }
 
@@ -210,9 +208,11 @@ pub(crate) fn link_file(store: &dyn Store, path: &str, state: &mut FileState, ho
         }
         Link::Merge => merge(store, path, state, hooks, remote),
     };
+    // The upload of what was saved met another write after the file was linked
+    // (`hash` set): the next turns are a pass's.
+    let linked_by_now = state.hash.is_some();
     match linked {
-        // Linked by now, an upload of what was saved met another write: the next turns are a pass's.
-        Err(e) if e.kind == Kind::Changed && state.hash.is_some() => sync_file(store, path, state, hooks),
+        Err(e) if e.kind == Kind::Changed && linked_by_now => sync_file(store, path, state, hooks),
         linked => linked,
     }
 }
@@ -348,16 +348,12 @@ fn upload_saved(store: &dyn Store, path: &str, state: &mut FileState, saved: Opt
 }
 
 /// Has the app save `bytes` over the local file still at `mark`, and reads
-/// back the version it saved, since an app may save other bytes than it was
-/// given. If the person saved again in between, it is the bytes as given:
-/// the next pass picks up the person's save. `None` when the file could not
+/// back what is there then: an app may save other bytes than it was given,
+/// and the person may have saved again since. `None` when the file could not
 /// be read back; `Changed` when the person saved before the app could.
 fn replace_and_read_back(hooks: &dyn FileHooks, bytes: &[u8], mark: &str) -> Result<Option<Local>, StoreError> {
-    let mark = hooks.replace_local(bytes, mark).map_err(StoreError::other)?.ok_or_else(|| StoreError::new(Kind::Changed, "The local file changed meanwhile."))?;
-    Ok(hooks.read_local().ok().map(|local| match local.mark == mark {
-        true => local,
-        false => Local { bytes: bytes.to_vec(), mark },
-    }))
+    hooks.replace_local(bytes, mark).map_err(StoreError::other)?.ok_or_else(|| StoreError::new(Kind::Changed, "The local file changed meanwhile."))?;
+    Ok(hooks.read_local().ok())
 }
 
 #[cfg(test)]
@@ -532,15 +528,14 @@ mod tests {
     }
 
     #[test]
-    fn a_save_by_the_person_before_the_read_back_goes_up_on_the_next_pass() {
+    fn a_save_by_the_person_before_the_read_back_goes_up_with_it() {
         let (store, app, mut state) = linked(b"a");
         store.plant(PATH, b"a\nc");
         app.rewrites.replace(Some("z"));
         app.saved_before_read.replace(Some(b"a\nc\nx".to_vec()));
         assert_eq!(sync_file(&store, PATH, &mut state, &app), Ok(Synced::Downloaded));
-        assert_eq!(store.bytes(PATH).unwrap(), b"a\nc", "the download as given is what the store has");
-        assert_eq!(sync_file(&store, PATH, &mut state, &app), Ok(Synced::Uploaded));
-        assert_eq!(store.bytes(PATH).unwrap(), b"a\nc\nx");
+        assert_eq!(store.bytes(PATH).unwrap(), b"a\nc\nx", "what is on the disk went up");
+        assert_eq!(sync_file(&store, PATH, &mut state, &app), Ok(Synced::Nothing));
     }
 
     #[test]
@@ -588,11 +583,7 @@ mod tests {
         // Read back after the save: the other device writes just then.
         app.meanwhile.replace(Some(Box::new(move || other.plant(PATH, b"a\nd"))));
         assert_eq!(sync_file(&*store, PATH, &mut state, &app), Ok(Synced::Merged(serde_json::json!({ "lines": 4 }))));
-        assert_eq!(app.local(), b"a
-c
-d
-z
-z", "the saved download merged with the other write, saved again");
+        assert_eq!(app.local(), b"a\nc\nd\nz\nz", "the saved download merged with the other write, saved again");
         assert_eq!(store.bytes(PATH).unwrap(), app.local(), "nothing of either is lost");
     }
 
