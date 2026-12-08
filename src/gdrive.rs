@@ -52,6 +52,24 @@ enum Space {
     Folder { name: String, ids: Mutex<Vec<String>> },
 }
 
+impl Space {
+    /// The scope the login asks for.
+    fn scope(&self) -> &'static str {
+        match self {
+            Space::AppData => APP_DATA_SCOPE,
+            Space::Folder { .. } => APP_FILES_SCOPE,
+        }
+    }
+
+    /// Where Drive searches.
+    fn spaces(&self) -> &'static str {
+        match self {
+            Space::AppData => "appDataFolder",
+            Space::Folder { .. } => "drive",
+        }
+    }
+}
+
 impl GoogleDrive {
     /// The app's hidden Drive folder, with the app's client (a Desktop client
     /// with its secret, or an Android client without) and credential keys.
@@ -70,15 +88,15 @@ impl GoogleDrive {
     }
 
     fn with(platform: Arc<dyn Platform>, setup: CloudSetup, space: Space) -> Self {
-        let scope = match space {
-            Space::AppData => APP_DATA_SCOPE,
-            Space::Folder { .. } => APP_FILES_SCOPE,
-        };
-        GoogleDrive { login: Login::new(provider(setup.clone(), scope), platform, setup), space, api: API.to_string() }
+        GoogleDrive { login: Login::new(provider(setup.clone(), space.scope()), platform, setup), space, api: API.to_string() }
     }
 
     fn files_url(&self) -> String {
         format!("{}/drive/v3/files", self.api)
+    }
+
+    fn file_url(&self, id: &str) -> String {
+        format!("{}/{id}", self.files_url())
     }
 
     fn uploads_url(&self) -> String {
@@ -92,13 +110,9 @@ impl GoogleDrive {
 
     /// One page of a search for `q` in the store's space, oldest first.
     fn search(&self, q: &str, fields: &str, page_size: u32, page_token: Option<&str>) -> Result<serde_json::Value, StoreError> {
-        let spaces = match self.space {
-            Space::AppData => "appDataFolder",
-            Space::Folder { .. } => "drive",
-        };
         let mut query = url::form_urlencoded::Serializer::new(String::new());
         query
-            .append_pair("spaces", spaces)
+            .append_pair("spaces", self.space.spaces())
             .append_pair("q", q)
             .append_pair("orderBy", "createdTime")
             .append_pair("fields", fields)
@@ -111,16 +125,12 @@ impl GoogleDrive {
         cloud::json(&reply.body, "Google Drive list")
     }
 
-    /// The app's folders, oldest first, and whether they are the ones found
-    /// before (else they were looked up now). None for the hidden folder.
-    fn folders(&self) -> Result<(Vec<String>, bool), StoreError> {
-        let Space::Folder { ids, .. } = &self.space else {
-            return Ok((Vec::new(), false));
-        };
-        let kept = ids.lock().unwrap().clone();
-        match kept.is_empty() {
-            true => Ok((self.find_folders()?, false)),
-            false => Ok((kept, true)),
+    /// The app's folders found before, oldest first; none for the hidden
+    /// folder, or before they were found.
+    fn kept(&self) -> Vec<String> {
+        match &self.space {
+            Space::AppData => Vec::new(),
+            Space::Folder { ids, .. } => ids.lock().unwrap().clone(),
         }
     }
 
@@ -160,15 +170,18 @@ impl GoogleDrive {
 
     /// The ids of the files with this name, oldest first, at most `limit`.
     fn find_files(&self, name: &str, limit: u32) -> Result<Vec<String>, StoreError> {
-        let (folders, kept) = self.folders()?;
-        let found = self.files_named(&folders, name, limit)?;
-        if !found.is_empty() || !kept {
+        let kept = self.kept();
+        if kept.is_empty() {
+            return self.files_named(&self.find_folders()?, name, limit);
+        }
+        let found = self.files_named(&kept, name, limit)?;
+        if !found.is_empty() {
             return Ok(found);
         }
         // The folders found before may have changed since (one trashed,
         // another device's made), so a miss looks them up again.
         let fresh = self.find_folders()?;
-        match fresh == folders {
+        match fresh == kept {
             true => Ok(found),
             false => self.files_named(&fresh, name, limit),
         }
@@ -182,12 +195,13 @@ impl GoogleDrive {
     }
 
     /// The folder a new file goes into: the hidden one, or the oldest of the
-    /// app's folders, made at the top of the Drive when there is none.
+    /// app's folders, made at the top of the Drive when there is none. Called
+    /// right after a lookup by name, which looked the folders up as needed.
     fn parent(&self) -> Result<String, StoreError> {
         let Space::Folder { name, ids } = &self.space else {
             return Ok("appDataFolder".to_string());
         };
-        if let Some(oldest) = self.folders()?.0.into_iter().next() {
+        if let Some(oldest) = self.kept().into_iter().next() {
             return Ok(oldest);
         }
         let metadata = serde_json::json!({ "name": name, "mimeType": FOLDER_TYPE });
@@ -200,7 +214,7 @@ impl GoogleDrive {
         // does not show the new folder yet keeps it.
         match self.find_folders()?.into_iter().next() {
             Some(oldest) if oldest != made => {
-                let _ = self.login.send("DELETE", &format!("{}/{made}", self.files_url()), None, &[]);
+                let _ = self.login.send("DELETE", &self.file_url(&made), None, &[]);
                 Ok(oldest)
             }
             Some(oldest) => Ok(oldest),
@@ -290,7 +304,7 @@ impl Store for GoogleDrive {
             return Err(StoreError::not_found(format!("Google Drive has no {path}")));
         };
         let bearer = self.login.bearer()?;
-        let url = format!("{}/{id}?alt=media", self.files_url());
+        let url = format!("{}?alt=media", self.file_url(&id));
         let reply = self.login.settle(http::send_file("GET", &url, &[("Authorization", bearer.expose())], &[]))?;
         let reply = self.login.expect(reply, &[200], "Google Drive download")?;
         let revision = Revision::of_content(&reply.body);
@@ -323,7 +337,7 @@ impl Store for GoogleDrive {
     fn delete(&self, path: &str, when: Precondition) -> Result<(), StoreError> {
         cloud::unconditional(&when, LABEL)?;
         for id in self.find_files(path, 10)? {
-            let reply = self.login.send("DELETE", &format!("{}/{id}", self.files_url()), None, &[])?;
+            let reply = self.login.send("DELETE", &self.file_url(&id), None, &[])?;
             if !matches!(reply.status, 200 | 204 | 404) {
                 return self.login.settle(Err(http::from_reply("Google Drive delete", &reply)));
             }
@@ -347,6 +361,7 @@ mod tests {
     use crate::cloud::tests::{setup, MemPlatform};
     use crate::error::Kind;
     use crate::http::tests::serve_requests;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
     fn the_authorize_address_asks_for_the_app_folder_and_offline_access() {
@@ -422,6 +437,19 @@ mod tests {
         seen.q.contains(FOLDER_TYPE) && seen.q.starts_with("name = 'Notes'")
     }
 
+    fn is_folder_create(seen: &Seen) -> bool {
+        seen.method == "POST" && seen.path == "/drive/v3/files"
+    }
+
+    /// The answers to the folder searches: `first` once, `later` after that.
+    fn folders_then(first: &'static [&'static str], later: &'static [&'static str]) -> impl Fn() -> (u16, String) {
+        let searches = AtomicUsize::new(0);
+        move || match searches.fetch_add(1, Ordering::SeqCst) {
+            0 => files(first),
+            _ => files(later),
+        }
+    }
+
     fn files(ids: &[&str]) -> (u16, String) {
         let files: Vec<_> = ids.iter().map(|id| serde_json::json!({ "id": id, "name": "db.kdbx", "size": "3" })).collect();
         (200, serde_json::json!({ "files": files }).to_string())
@@ -442,17 +470,11 @@ mod tests {
 
     #[test]
     fn the_first_write_makes_the_folder_and_writes_into_the_oldest() {
-        let made = Arc::new(Mutex::new(false));
+        // Another device made its folder at the same moment, a little earlier.
+        let folders = folders_then(&[], &["older", "mine"]);
         let (drive, log) = fake_drive(move |seen| match (seen.method.as_str(), seen.path.as_str()) {
-            // Another device made its folder at the same moment, a little earlier.
-            ("GET", _) if is_folder_search(seen) => match *made.lock().unwrap() {
-                true => files(&["older", "mine"]),
-                false => files(&[]),
-            },
-            ("POST", "/drive/v3/files") => {
-                *made.lock().unwrap() = true;
-                (200, r#"{"id":"mine"}"#.into())
-            }
+            ("GET", _) if is_folder_search(seen) => folders(),
+            _ if is_folder_create(seen) => (200, r#"{"id":"mine"}"#.into()),
             ("POST", "/upload/drive/v3/files") => (200, r#"{"id":"file"}"#.into()),
             ("DELETE", "/drive/v3/files/mine") => (204, String::new()),
             _ => (500, "unexpected".into()),
@@ -460,7 +482,7 @@ mod tests {
         drive.put("db.kdbx", b"abc", Precondition::None).unwrap();
         let log = log.lock().unwrap();
         assert!(log.iter().any(|seen| seen.method == "DELETE" && seen.path == "/drive/v3/files/mine"), "the empty folder made here goes");
-        let folder = log.iter().find(|seen| seen.path == "/drive/v3/files" && seen.method == "POST").unwrap();
+        let folder = log.iter().find(|seen| is_folder_create(seen)).unwrap();
         assert!(folder.body.contains(r#""name":"Notes""#) && folder.body.contains(FOLDER_TYPE), "{}", folder.body);
         let upload = log.iter().find(|seen| seen.path == "/upload/drive/v3/files").unwrap();
         assert!(upload.body.contains(r#""parents":["older"]"#), "{}", upload.body);
@@ -468,17 +490,10 @@ mod tests {
 
     #[test]
     fn lookups_cover_every_folder_and_a_miss_looks_the_folders_up_again() {
-        let searches = Arc::new(Mutex::new(0));
+        // A second folder shows up after the first search.
+        let folders = folders_then(&["a"], &["a", "b"]);
         let (drive, log) = fake_drive(move |seen| match seen.method.as_str() {
-            "GET" if is_folder_search(seen) => {
-                let mut searches = searches.lock().unwrap();
-                *searches += 1;
-                // A second folder shows up after the first search.
-                match *searches {
-                    1 => files(&["a"]),
-                    _ => files(&["a", "b"]),
-                }
-            }
+            "GET" if is_folder_search(seen) => folders(),
             "GET" if seen.path.ends_with("/file") => (200, "abc".into()),
             "GET" if seen.q.contains("'b' in parents") => files(&["file"]),
             "GET" => files(&[]),
@@ -497,17 +512,10 @@ mod tests {
 
     #[test]
     fn a_write_after_the_folder_was_trashed_goes_to_a_live_one() {
-        let searches = Arc::new(Mutex::new(0));
+        // The person trashed "old" after it was found; another device made "new".
+        let folders = folders_then(&["old"], &["new"]);
         let (drive, log) = fake_drive(move |seen| match (seen.method.as_str(), seen.path.as_str()) {
-            ("GET", _) if is_folder_search(seen) => {
-                let mut searches = searches.lock().unwrap();
-                *searches += 1;
-                // The person trashed "old" after it was found; another device made "new".
-                match *searches {
-                    1 => files(&["old"]),
-                    _ => files(&["new"]),
-                }
-            }
+            ("GET", _) if is_folder_search(seen) => folders(),
             // Files in a trashed folder are trashed too: nothing is found in "old".
             ("GET", _) => files(&[]),
             ("POST", "/upload/drive/v3/files") => (200, r#"{"id":"file"}"#.into()),
@@ -518,6 +526,6 @@ mod tests {
         let log = log.lock().unwrap();
         let upload = log.iter().find(|seen| seen.path == "/upload/drive/v3/files").unwrap();
         assert!(upload.body.contains(r#""parents":["new"]"#), "{}", upload.body);
-        assert!(!log.iter().any(|seen| seen.method == "POST" && seen.path == "/drive/v3/files"), "no folder is made");
+        assert!(!log.iter().any(is_folder_create), "no folder is made");
     }
 }
