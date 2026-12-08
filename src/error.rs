@@ -40,6 +40,7 @@ impl Kind {
     /// What a failure of this kind says first, before the store's own words:
     /// the store's words alone would not tell a refused permission from a
     /// refused login.
+    #[cfg(any(feature = "dal", feature = "http"))]
     pub(crate) fn preface(self) -> &'static str {
         match self {
             Kind::Forbidden => "the login is accepted, but it may not do this here. ",
