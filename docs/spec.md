@@ -332,7 +332,12 @@ For data that is one file with a format-defined merge (KDBX).
   overwritten by a pass. A refusal can come from the app's state rather than the file (it opens only with a
   secret the person has not given yet), so, like a blocked store, it waits for the person: `sync_now` has
   every refused file checked again, and one `verify` still refuses is refused again. A refusal fails the job
-  as `Data`, so the pass that checks it again is the one the app's `changed` or reconcile queues next.
+  as `Data`, so the pass that checks it again is the one the app's `changed` or reconcile queues next. Every
+  pass that meets a refusal fails with its reason, the app's words from `Refuse(reason)`, which
+  `synckit.json` keeps. While the store names the refused file by the strong tag it had when a pass read
+  it, a pass fails after a stat and reads nothing, whatever the local file did (a refused file is never
+  written over); like the tag of the last sync, that tag lives in memory only, so the first pass after a
+  start or `sync_now` reads the file.
 - **Hooks** (`trait FileHooks`): `read_local() -> Local { bytes, mark }`, `local_changed_since(mark)`,
   `verify(bytes) -> Verdict`, where `Verdict` is `Accept`, `Refuse(reason)` or **`Defer`** (the app cannot
   check the file now — its data is locked: the pass ends as `Deferred`, nothing is recorded against the

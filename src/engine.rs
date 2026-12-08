@@ -601,15 +601,21 @@ impl Engine {
                     file.revision = kept.revision.clone();
                 }
             }
-            if file.refused == before.refused {
+            let hash = |state: &FileState| state.refused.as_ref().map(|r| r.hash.clone());
+            if hash(&file) == hash(before) {
+                // Likewise a refused file's tag, while that refusal is kept.
+                let tag = file.refused.take().and_then(|r| r.revision);
                 file.refused = kept.refused.clone();
+                if let Some(refusal) = file.refused.as_mut().filter(|r| tag.is_some() && Some(&r.hash) == hash(before).as_ref()) {
+                    refusal.revision = tag;
+                }
             }
         }
         if kept == file {
             return;
         }
-        // The revision is not saved: a change to it alone writes nothing.
-        let saved = (&kept.hash, &kept.mark, &kept.refused) != (&file.hash, &file.mark, &file.refused);
+        // Revisions are not saved: a change to them alone writes nothing.
+        let saved = !kept.saved_alike(&file);
         state.files.entry(dataset.to_string()).or_default().insert(store.to_string(), file);
         forget_empty(&mut state.files);
         if saved {
@@ -1123,10 +1129,30 @@ mod tests {
         assert_eq!(engine.sync_file("notes", &store, "notes.dat", &local).unwrap_err().kind, Kind::Data, "checked again, and refused again");
         assert!(refused().is_some());
         assert_eq!(store.bytes("notes.dat").unwrap(), b"bad", "never written over");
-        // The person asks while a pass that still knows the refusal runs.
+        // The person asks while a pass that still knows the refusal runs (the
+        // same bytes again, so the pass reads them).
+        store.plant("notes.dat", b"bad");
         let asks_meanwhile = Meanwhile(&local, || engine.sync_now());
         assert_eq!(engine.sync_file("notes", &store, "notes.dat", &asks_meanwhile).unwrap_err().kind, Kind::Data);
         assert_eq!(refused(), None, "the pass did not put the refusal back");
+    }
+
+    #[test]
+    fn a_refusal_keeps_its_reason_and_skips_reads_until_the_file_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, local) = (FakeStore::new(), LocalFile(Mutex::new(b"a".to_vec())));
+        let engine = Engine::open(dir.path(), Some("pc"), datasets(), Script::new(|_| Ok(()))).unwrap();
+        engine.sync_file("notes", &store, "notes.dat", &local).unwrap();
+        store.plant("notes.dat", b"bad");
+        assert_eq!(engine.sync_file("notes", &store, "notes.dat", &local).unwrap_err().message, "not this app's");
+        let reads = store.reads();
+        assert_eq!(engine.sync_file("notes", &store, "notes.dat", &local).unwrap_err().message, "not this app's");
+        assert_eq!(store.reads(), reads, "the store named it unchanged");
+        drop(engine);
+        let engine = Engine::open(dir.path(), Some("pc"), datasets(), Script::new(|_| Ok(()))).unwrap();
+        assert_eq!(engine.sync_file("notes", &store, "notes.dat", &local).unwrap_err().message, "not this app's", "after a start too");
+        assert_eq!(engine.sync_file("notes", &store, "notes.dat", &local).unwrap_err().message, "not this app's");
+        assert_eq!(store.reads(), reads + 1, "read once after the start: the tag of that read is kept");
     }
 
     #[test]
