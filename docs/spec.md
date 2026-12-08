@@ -132,6 +132,7 @@ One error type for every store; each kind has one handling in the engine (§5.3)
 | `NotConnected` | no login kept | the store is skipped, not failed |
 | `Offline` | no answer (network, timeout, refused connection) | retry with back-off |
 | `SignIn` | the login was turned down (expired or revoked token, wrong password) | stop for that store; status asks to sign in again |
+| `Forbidden` | the login was accepted, but may not do this here (a read-only share, a folder the account may not write to; HTTP 403) | retry with back-off; status shows the failure; the store is not stopped and the login is kept |
 | `Changed` | a condition failed: someone else wrote first | start the job again from its decision |
 | `Busy` | the file is in use (a folder replace refused) | retry soon: 25 ms steps for up to 1 s, then back-off |
 | `RateLimited { after }` | the store asks to slow down | wait at least `after`, at least 5 min |
@@ -230,6 +231,13 @@ more pass.
   `Full` 30 min without counting; `Busy` short steps first (§4.3).
 - After **12** failed tries a job is dropped until the same work is queued again; the store's status keeps
   the last failure. An `Unsupported` job is dropped at once.
+- A 401 is `SignIn`, and so is a 403 that names missing OAuth scopes, since signing in again asks for them,
+  and any refusal from a cloud's token endpoint. A 403 that says the store is full is `Full`, one that says
+  to slow down `RateLimited`, and any other 403 is `Forbidden`: it is about a path, not the login (some
+  servers answer it for a locked file), so it does not stop the store, the clouds keep their access token,
+  and the store's status is `Error` until a job succeeds once the server's permissions change (on a later
+  try, or when the same work is queued again after the tries ran out). It has no state of its own: the
+  message says the login may not do this here.
 - `SignIn` and `Certificate` stop every job for that store until the person acts (the app calls `unblock`
   when the store is connected again, or `sync_now`); the jobs stay. The stop takes effect within the round
   (the store's next job is not tried) and is kept in `synckit.json`, so a restart does not spend the jobs'
@@ -258,7 +266,7 @@ Per store, one state, which the app shows (a row in settings, a status line, a t
 | `Waiting { reason }` | offline, the store is full, it asks to slow down — work is kept |
 | `SignIn { message }` | the login is needed again |
 | `Certificate { message }` | the certificate changed or is not trusted |
-| `Error { message, since }` | the last failure, until a sync succeeds |
+| `Error { message, since }` | the last failure, until a sync succeeds (a `Forbidden` failure's message says the login may not do this here) |
 
 A change of state reaches the app's `Handler::event` as `Event::Store { id, state }`; `store_state(id)`
 reads it. After each round the app's `Handler::ran` gets the jobs that ran and how (Book Reader reports the

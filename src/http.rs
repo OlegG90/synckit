@@ -127,7 +127,10 @@ pub fn from_reply(what: &str, reply: &Reply) -> StoreError {
         409 | 403 if said.contains("insufficient_space") || said.contains("storageQuotaExceeded") => Kind::Full,
         // Drive says it is rate limited with a 403.
         403 if said.contains("ateLimitExceeded") => Kind::RateLimited { after: reply.retry_after.map(Duration::from_secs) },
-        401 | 403 => Kind::SignIn,
+        // A token without the scopes needed: signing in again asks for them.
+        403 if said.contains("insufficientScopes") || said.contains("ACCESS_TOKEN_SCOPE_INSUFFICIENT") || said.contains("missing_scope") => Kind::SignIn,
+        401 => Kind::SignIn,
+        403 => Kind::Forbidden,
         404 => Kind::NotFound,
         412 => Kind::Changed,
         // WebDAV's Locked: another client holds the file.
@@ -137,7 +140,13 @@ pub fn from_reply(what: &str, reply: &Reply) -> StoreError {
         507 => Kind::Full,
         status => Kind::Http { status },
     };
-    StoreError::new(kind, format!("{what} failed ({}): {}", reply.status, said.trim()))
+    failed(kind, what, reply.status, &said)
+}
+
+/// An answer that is not a success as a failure of `kind`: "<what> failed
+/// (status): <what the server said>".
+pub(crate) fn failed(kind: Kind, what: &str, status: u16, said: &str) -> StoreError {
+    StoreError::new(kind, format!("{what} failed ({status}): {}{}", kind.preface(), said.trim()))
 }
 
 /// Why a request got no answer, sorted and said in plain words.
@@ -202,7 +211,7 @@ pub fn plain_http_allowed(host: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn reply(status: u16) -> Reply {
@@ -212,6 +221,15 @@ mod tests {
     #[test]
     fn answers_are_sorted_by_status() {
         assert_eq!(from_reply("PUT", &reply(401)).kind, Kind::SignIn);
+        let forbidden = from_reply("WebDAV upload", &reply(403));
+        assert_eq!(forbidden.kind, Kind::Forbidden);
+        assert_eq!(forbidden.message, "WebDAV upload failed (403): the login is accepted, but it may not do this here. nope");
+        let said = |body: &str| from_reply("PUT", &Reply { body: body.into(), retry_after: None, ..reply(403) }).kind;
+        assert_eq!(said(r#"{"error":{"errors":[{"reason":"insufficientScopes"}]}}"#), Kind::SignIn, "a token without the scopes");
+        assert_eq!(said(r#"{"error":{"details":[{"reason":"ACCESS_TOKEN_SCOPE_INSUFFICIENT"}]}}"#), Kind::SignIn);
+        assert_eq!(said(r#"{"error_summary":"missing_scope/"}"#), Kind::SignIn);
+        assert_eq!(said(r#"{"error":{"errors":[{"reason":"storageQuotaExceeded"}]}}"#), Kind::Full);
+        assert_eq!(said(r#"{"error":{"errors":[{"reason":"userRateLimitExceeded"}]}}"#), Kind::RateLimited { after: None });
         assert_eq!(from_reply("PUT", &reply(412)).kind, Kind::Changed);
         assert_eq!(from_reply("PUT", &reply(423)).kind, Kind::Busy);
         assert_eq!(from_reply("PUT", &reply(429)).kind, Kind::RateLimited { after: Some(Duration::from_secs(120)) });
@@ -234,8 +252,10 @@ mod tests {
 
     /// Serves each connection's request with the answer `answer` gives for its
     /// request line, and returns the server's address.
-    fn serve(answer: impl Fn(&str) -> String + Send + 'static) -> String {
-        use std::io::{BufRead, BufReader, Write};
+    /// A server on a free local port that gives each request, read whole,
+    /// the answer `answer` makes from its first line.
+    pub(crate) fn serve(answer: impl Fn(&str) -> String + Send + 'static) -> String {
+        use std::io::{BufRead, BufReader, Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = format!("http://{}", listener.local_addr().unwrap());
         std::thread::spawn(move || {
@@ -243,10 +263,16 @@ mod tests {
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
                 let mut line = String::new();
                 reader.read_line(&mut line).unwrap();
+                // The body is read too: closing on an unread body resets the connection.
+                let mut length = 0;
                 let mut header = String::new();
                 while reader.read_line(&mut header).is_ok_and(|n| n > 2) {
+                    if let Some(value) = header.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = value.trim().parse().unwrap_or(0);
+                    }
                     header.clear();
                 }
+                let _ = reader.read_exact(&mut vec![0; length]);
                 let _ = (&stream).write_all(answer(&line).as_bytes());
             }
         });

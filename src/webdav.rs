@@ -85,9 +85,19 @@ impl WebDav {
         http::send(method, &self.url_of(path), &all, body)
     }
 
-    /// An OpenDAL failure as a store failure.
+    /// An OpenDAL failure as a store failure: a 403 is a login that may not
+    /// do this, a 401 a login turned down.
     fn error(what: &str) -> impl Fn(opendal::Error) -> StoreError + '_ {
-        move |e| dal::error(e, "WebDAV", what, Kind::SignIn)
+        move |e| {
+            // OpenDAL gives a 401 as an unexpected answer; its status is only
+            // in the response it keeps in the error's context.
+            let turned_down = e.to_string().contains("status: 401");
+            let failed = dal::error(e, "WebDAV", what, Kind::Forbidden);
+            match turned_down {
+                true => StoreError { kind: Kind::SignIn, ..failed },
+                false => failed,
+            }
+        }
     }
 
     /// The file's current ETag, if the server gives one.
@@ -364,6 +374,27 @@ mod tests {
         let store = store(&format!("http://{closed}/sync"));
         assert_eq!(store.list("").unwrap_err().kind, Kind::Offline);
         assert_eq!(store.put("a", b"a", Precondition::None).unwrap_err().kind, Kind::Offline);
+    }
+
+    /// A server on a free local port that answers every request with `status`.
+    fn refusing(status: u16) -> String {
+        let server = crate::http::tests::serve(move |_| format!("HTTP/1.1 {status} No\r\nContent-Length: 2\r\nConnection: close\r\n\r\nno"));
+        format!("{server}/sync")
+    }
+
+    #[test]
+    fn a_wrong_login_asks_to_sign_in_and_a_refused_permission_does_not() {
+        let turned_down = store(&refusing(401));
+        assert_eq!(turned_down.list("").unwrap_err().kind, Kind::SignIn);
+        assert_eq!(turned_down.get("a.json").unwrap_err().kind, Kind::SignIn);
+        assert_eq!(turned_down.put("a.json", b"a", Precondition::None).unwrap_err().kind, Kind::SignIn);
+        let forbidden = store(&refusing(403));
+        assert_eq!(forbidden.list("").unwrap_err().kind, Kind::Forbidden);
+        assert_eq!(forbidden.get("a.json").unwrap_err().kind, Kind::Forbidden);
+        let put = forbidden.put("a.json", b"a", Precondition::None).unwrap_err();
+        assert_eq!(put.kind, Kind::Forbidden);
+        assert!(put.message.contains("may not do this here"), "{}", put.message);
+        assert_eq!(forbidden.delete("a.json", Precondition::None).unwrap_err().kind, Kind::Forbidden);
     }
 
     #[test]

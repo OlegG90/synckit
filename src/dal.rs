@@ -19,8 +19,8 @@ pub(crate) fn limited(op: Operator) -> Operator {
 }
 
 /// An OpenDAL failure as a store failure: "<label> <what> failed: <why>".
-/// `denied` is what a refused permission means for this store: a login turned
-/// down for a server, a file in use for a folder.
+/// `denied` is what a refused permission means for this store: a login that
+/// may not do this for a server, a file in use for a folder.
 pub(crate) fn error(e: opendal::Error, label: &str, what: &str, denied: Kind) -> StoreError {
     let said = e.to_string();
     let kind = match e.kind() {
@@ -35,7 +35,7 @@ pub(crate) fn error(e: opendal::Error, label: &str, what: &str, denied: Kind) ->
         _ if e.is_temporary() => Kind::Offline,
         _ => Kind::Http { status: 0 },
     };
-    StoreError::new(kind, format!("{label} {what} failed: {said}"))
+    StoreError::new(kind, format!("{label} {what} failed: {}{said}", kind.preface()))
 }
 
 #[cfg(test)]
@@ -49,7 +49,7 @@ mod tests {
     #[test]
     fn failures_are_sorted_into_the_store_kinds() {
         assert_eq!(kind(opendal::Error::new(ErrorKind::NotFound, "gone"), Kind::SignIn), Kind::NotFound);
-        assert_eq!(kind(opendal::Error::new(ErrorKind::PermissionDenied, "403"), Kind::SignIn), Kind::SignIn);
+        assert_eq!(kind(opendal::Error::new(ErrorKind::PermissionDenied, "403"), Kind::Forbidden), Kind::Forbidden);
         assert_eq!(kind(opendal::Error::new(ErrorKind::PermissionDenied, "403"), Kind::Busy), Kind::Busy, "a folder's file in use");
         assert_eq!(kind(opendal::Error::new(ErrorKind::RateLimited, "429"), Kind::SignIn), Kind::RateLimited { after: None });
         assert_eq!(kind(opendal::Error::new(ErrorKind::ConditionNotMatch, "412"), Kind::SignIn), Kind::Changed);

@@ -13,6 +13,9 @@ pub enum Kind {
     Offline,
     /// The login was turned down (an expired or revoked token, a wrong password).
     SignIn,
+    /// The login was accepted, but it may not do this here (a read-only share,
+    /// a folder the account may not write to).
+    Forbidden,
     /// A condition failed: someone else wrote first.
     Changed,
     /// The file is in use (a folder's replace was refused).
@@ -31,6 +34,19 @@ pub enum Kind {
     Http { status: u16 },
     /// The store cannot do what was asked: a programming error.
     Unsupported,
+}
+
+impl Kind {
+    /// What a failure of this kind says first, before the store's own words:
+    /// the store's words alone would not tell a refused permission from a
+    /// refused login.
+    #[cfg(any(feature = "dal", feature = "http"))]
+    pub(crate) fn preface(self) -> &'static str {
+        match self {
+            Kind::Forbidden => "the login is accepted, but it may not do this here. ",
+            _ => "",
+        }
+    }
 }
 
 /// A store failure: its kind and the sentence shown for it.
