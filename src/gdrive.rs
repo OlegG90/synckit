@@ -1,6 +1,6 @@
 //! Google Drive, through the Drive v3 API: the files of the app's hidden Drive
-//! folder (`appDataFolder`, scope `drive.appdata`), moved from Book Reader as
-//! it was, or of a visible folder of the app's own (scope `drive.file`), where
+//! folder (`appDataFolder`, scope `drive.appdata`), as they were before
+//! SyncKit, or of a visible folder of the app's own (scope `drive.file`), where
 //! other programs the person opens the files with can read and write them too.
 
 use crate::cloud::{self, Cloud, CloudSetup, Login};
@@ -138,14 +138,15 @@ impl GoogleDrive {
     }
 
     /// `q` narrowed to the store's files: in the hidden folder, or in the
-    /// app's folders; `None` when the app has no folder yet.
+    /// app's folders and not a folder themselves; `None` when the app has no
+    /// folder yet.
     fn within(&self, folders: &[String], q: &str) -> Option<String> {
         match self.space {
             Space::AppData => Some(q.to_string()),
             Space::Folder { .. } if folders.is_empty() => None,
             Space::Folder { .. } => {
                 let parents: Vec<String> = folders.iter().map(|id| format!("{} in parents", quoted(id))).collect();
-                Some(format!("{q} and ({})", parents.join(" or ")))
+                Some(format!("{q} and mimeType != '{FOLDER_TYPE}' and ({})", parents.join(" or ")))
             }
         }
     }
@@ -195,8 +196,13 @@ impl GoogleDrive {
         let made = cloud::json(&reply.body, "Google Drive folder")?["id"].as_str().map(str::to_string);
         let made = made.ok_or_else(|| StoreError::data("Google Drive made a folder without an id"))?;
         // Another device may have made one at the same moment: the oldest is
-        // everyone's. A search that does not show the new folder yet keeps it.
+        // everyone's, and the one made here, still empty, goes. A search that
+        // does not show the new folder yet keeps it.
         match self.find_folders()?.into_iter().next() {
+            Some(oldest) if oldest != made => {
+                let _ = self.login.send("DELETE", &format!("{}/{made}", self.files_url()), None, &[]);
+                Ok(oldest)
+            }
             Some(oldest) => Ok(oldest),
             None => {
                 *ids.lock().unwrap() = vec![made.clone()];
@@ -253,11 +259,11 @@ impl Store for GoogleDrive {
     }
 
     /// The files of the hidden folder or of the app's folders, which are
-    /// looked up again first. Folders put in the app's folder are not files.
+    /// looked up again first.
     fn list(&self, dir: &str) -> Result<Vec<Entry>, StoreError> {
         cloud::root_only(dir, LABEL)?;
         let folders = self.find_folders()?;
-        let Some(q) = self.within(&folders, &format!("trashed = false and mimeType != '{FOLDER_TYPE}'")) else {
+        let Some(q) = self.within(&folders, "trashed = false") else {
             return Ok(Vec::new());
         };
         let mut entries = Vec::new();
@@ -448,10 +454,12 @@ mod tests {
                 (200, r#"{"id":"mine"}"#.into())
             }
             ("POST", "/upload/drive/v3/files") => (200, r#"{"id":"file"}"#.into()),
+            ("DELETE", "/drive/v3/files/mine") => (204, String::new()),
             _ => (500, "unexpected".into()),
         });
         drive.put("db.kdbx", b"abc", Precondition::None).unwrap();
         let log = log.lock().unwrap();
+        assert!(log.iter().any(|seen| seen.method == "DELETE" && seen.path == "/drive/v3/files/mine"), "the empty folder made here goes");
         let folder = log.iter().find(|seen| seen.path == "/drive/v3/files" && seen.method == "POST").unwrap();
         assert!(folder.body.contains(r#""name":"Notes""#) && folder.body.contains(FOLDER_TYPE), "{}", folder.body);
         let upload = log.iter().find(|seen| seen.path == "/upload/drive/v3/files").unwrap();
@@ -482,8 +490,34 @@ mod tests {
         assert_eq!(bytes, b"abc");
         let log = log.lock().unwrap();
         let listing = &log[1];
-        assert!(listing.q.ends_with(&format!("mimeType != '{FOLDER_TYPE}' and ('a' in parents)")), "{}", listing.q);
+        assert_eq!(listing.q, format!("trashed = false and mimeType != '{FOLDER_TYPE}' and ('a' in parents)"));
         let found = log.iter().find(|seen| seen.q.contains("'b' in parents")).unwrap();
         assert!(found.q.ends_with("and ('a' in parents or 'b' in parents)"), "{}", found.q);
+    }
+
+    #[test]
+    fn a_write_after_the_folder_was_trashed_goes_to_a_live_one() {
+        let searches = Arc::new(Mutex::new(0));
+        let (drive, log) = fake_drive(move |seen| match (seen.method.as_str(), seen.path.as_str()) {
+            ("GET", _) if is_folder_search(seen) => {
+                let mut searches = searches.lock().unwrap();
+                *searches += 1;
+                // The person trashed "old" after it was found; another device made "new".
+                match *searches {
+                    1 => files(&["old"]),
+                    _ => files(&["new"]),
+                }
+            }
+            // Files in a trashed folder are trashed too: nothing is found in "old".
+            ("GET", _) => files(&[]),
+            ("POST", "/upload/drive/v3/files") => (200, r#"{"id":"file"}"#.into()),
+            _ => (500, "unexpected".into()),
+        });
+        assert!(drive.list("").unwrap().is_empty());
+        drive.put("db.kdbx", b"abc", Precondition::None).unwrap();
+        let log = log.lock().unwrap();
+        let upload = log.iter().find(|seen| seen.path == "/upload/drive/v3/files").unwrap();
+        assert!(upload.body.contains(r#""parents":["new"]"#), "{}", upload.body);
+        assert!(!log.iter().any(|seen| seen.method == "POST" && seen.path == "/drive/v3/files"), "no folder is made");
     }
 }
