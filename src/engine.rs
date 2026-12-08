@@ -372,7 +372,7 @@ struct Inner {
     /// never wait for each other.
     running: Mutex<Vec<Job>>,
     /// Class A passes on one dataset and store run one at a time.
-    files_busy: Locks,
+    file_passes: Locks,
     woken: Mutex<bool>,
     bell: Condvar,
     stopping: AtomicBool,
@@ -419,7 +419,7 @@ impl Engine {
             stores: Mutex::new(stores),
             reconcile: Mutex::new(reconcile),
             running: Mutex::new(Vec::new()),
-            files_busy: Locks::default(),
+            file_passes: Locks::default(),
             woken: Mutex::new(false),
             bell: Condvar::new(),
             stopping: AtomicBool::new(false),
@@ -549,7 +549,7 @@ impl Engine {
     /// each starts from what the last one kept; a hook of the pass must not
     /// call `sync_file`, `link_file` or `forget_file` for the same file.
     fn with_file<T>(&self, dataset: &str, store: &str, pass: impl FnOnce(&mut FileState) -> T) -> T {
-        self.0.files_busy.one_at_a_time(&format!("{dataset}\n{store}"), || {
+        self.0.file_passes.one_at_a_time((dataset, store), || {
             let before = self.0.state.lock().unwrap().files.get(dataset).and_then(|stores| stores.get(store)).cloned().unwrap_or_default();
             let mut file = before.clone();
             let done = pass(&mut file);
@@ -928,6 +928,28 @@ mod tests {
     /// A local file of class A in memory, its mark the bytes themselves.
     struct LocalFile(Mutex<Vec<u8>>);
 
+    /// A local file that runs `meanwhile` inside a pass, each time the pass
+    /// checks the mark.
+    struct Meanwhile<'a, F: Fn()>(&'a LocalFile, F);
+    impl<F: Fn()> FileHooks for Meanwhile<'_, F> {
+        fn read_local(&self) -> Result<crate::file::Local, String> {
+            self.0.read_local()
+        }
+        fn local_changed_since(&self, mark: &str) -> bool {
+            (self.1)();
+            self.0.local_changed_since(mark)
+        }
+        fn verify(&self, remote: &[u8]) -> crate::file::Verdict {
+            self.0.verify(remote)
+        }
+        fn merge(&self, local: &[u8], remote: &[u8]) -> crate::file::Merge {
+            self.0.merge(local, remote)
+        }
+        fn replace_local(&self, bytes: &[u8], mark: &str) -> Result<Option<String>, String> {
+            self.0.replace_local(bytes, mark)
+        }
+    }
+
     impl FileHooks for LocalFile {
         fn read_local(&self) -> Result<crate::file::Local, String> {
             let bytes = self.0.lock().unwrap().clone();
@@ -1000,26 +1022,8 @@ mod tests {
         assert!(refused().is_some());
         assert_eq!(store.bytes("notes.dat").unwrap(), b"bad", "never written over");
         // The person asks while a pass that still knows the refusal runs.
-        struct AsksMeanwhile<'a>(&'a LocalFile, &'a Engine);
-        impl FileHooks for AsksMeanwhile<'_> {
-            fn read_local(&self) -> Result<crate::file::Local, String> {
-                self.0.read_local()
-            }
-            fn local_changed_since(&self, mark: &str) -> bool {
-                self.1.sync_now();
-                self.0.local_changed_since(mark)
-            }
-            fn verify(&self, remote: &[u8]) -> crate::file::Verdict {
-                self.0.verify(remote)
-            }
-            fn merge(&self, local: &[u8], remote: &[u8]) -> crate::file::Merge {
-                self.0.merge(local, remote)
-            }
-            fn replace_local(&self, bytes: &[u8], mark: &str) -> Result<Option<String>, String> {
-                self.0.replace_local(bytes, mark)
-            }
-        }
-        assert_eq!(engine.sync_file("notes", &store, "notes.dat", &AsksMeanwhile(&local, &engine)).unwrap_err().kind, Kind::Data);
+        let asks_meanwhile = Meanwhile(&local, || engine.sync_now());
+        assert_eq!(engine.sync_file("notes", &store, "notes.dat", &asks_meanwhile).unwrap_err().kind, Kind::Data);
         assert_eq!(refused(), None, "the pass did not put the refusal back");
     }
 
@@ -1195,38 +1199,20 @@ mod tests {
 
     #[test]
     fn passes_on_one_file_run_one_at_a_time() {
-        /// A local file whose first check of the mark says it is inside the
-        /// pass, then waits until told.
-        struct Slow<'a>(&'a LocalFile, Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>);
-        impl FileHooks for Slow<'_> {
-            fn read_local(&self) -> Result<crate::file::Local, String> {
-                self.0.read_local()
-            }
-            fn local_changed_since(&self, mark: &str) -> bool {
-                let first = self.1.lock().unwrap().take();
-                if let Some((inside, go)) = first {
-                    inside.send(()).unwrap();
-                    go.recv().unwrap();
-                }
-                self.0.local_changed_since(mark)
-            }
-            fn verify(&self, remote: &[u8]) -> crate::file::Verdict {
-                self.0.verify(remote)
-            }
-            fn merge(&self, local: &[u8], remote: &[u8]) -> crate::file::Merge {
-                self.0.merge(local, remote)
-            }
-            fn replace_local(&self, bytes: &[u8], mark: &str) -> Result<Option<String>, String> {
-                self.0.replace_local(bytes, mark)
-            }
-        }
         let dir = tempfile::tempdir().unwrap();
         let (store, local) = (FakeStore::new(), LocalFile(Mutex::new(b"a".to_vec())));
         let engine = Engine::open(dir.path(), Some("pc"), datasets(), Script::new(|_| Ok(()))).unwrap();
         engine.sync_file("notes", &store, "notes.dat", &local).unwrap();
         *local.0.lock().unwrap() = b"b".to_vec();
         let ((inside, entered), (go, wait)) = (std::sync::mpsc::channel(), std::sync::mpsc::channel());
-        let slow = Slow(&local, Mutex::new(Some((inside, wait))));
+        // The first check of the mark says it is inside the pass, then waits until told.
+        let first = Mutex::new(Some((inside, wait)));
+        let slow = Meanwhile(&local, || {
+            if let Some((inside, go)) = first.lock().unwrap().take() {
+                inside.send(()).unwrap();
+                go.recv().unwrap();
+            }
+        });
         std::thread::scope(|s| {
             let first = s.spawn(|| engine.sync_file("notes", &store, "notes.dat", &slow));
             entered.recv().unwrap();
