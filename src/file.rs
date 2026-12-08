@@ -9,7 +9,7 @@
 //! (Apache's for a file under a second old) can name two versions. Only when
 //! the store names the version last synced by a strong tag, and the local
 //! file did not change, is the file not read at all; the same goes for a
-//! refused file the store names by the strong tag it had when it was read. An
+//! refused file the store names by the strong tag it was read under. An
 //! upload is conditional on the revision the pass read, so another device's
 //! write in between is never overwritten.
 
@@ -35,15 +35,21 @@ pub(crate) struct FileState {
     /// local file holds what the store lacks (a merge not uploaded yet).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mark: Option<String>,
-    /// A remote file the app's `verify` refused: it is not taken, and never
-    /// written over, until it changes or the person asks for it to be
-    /// checked again (`sync_now`).
-    #[serde(flatten)]
-    pub refused: Option<Refusal>,
-    /// The store's strong tag of the remote file at the last sync: a pass
-    /// that finds it unchanged, with the local file unchanged too, reads
-    /// nothing. A weak tag can name two versions, so it is never kept. It
-    /// lives in memory only: the first pass after a start reads the file.
+    /// The SHA-256 of a remote file the app's `verify` refused: it is not
+    /// taken, and never written over, until it changes or the person asks
+    /// for it to be checked again (`sync_now`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused: Option<String>,
+    /// Why `verify` refused it, in the app's words: every pass that meets the
+    /// refusal fails with it. `None` in a state file from before reasons were
+    /// kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// The store's strong tag of the remote file as last read: at the last
+    /// sync, or the refused file's while a refusal stands. A pass that finds
+    /// it unchanged reads nothing. A weak tag can name two versions, so it is
+    /// never kept. It lives in memory only: the first pass after a start
+    /// reads the file.
     #[serde(skip)]
     pub revision: Option<Revision>,
 }
@@ -52,53 +58,11 @@ impl FileState {
     /// Both sides equal: the remote file with this hash and revision, the
     /// local one with this mark.
     fn synced(hash: String, mark: String, revision: Revision) -> FileState {
-        FileState { hash: Some(hash), mark: Some(mark), refused: None, revision: trusted(revision) }
+        FileState { hash: Some(hash), mark: Some(mark), refused: None, reason: None, revision: trusted(revision) }
     }
 
-    /// Takes the refusal `kept` holds now in place of the one a pass that
-    /// started from `before` left, unless the pass refused another file or
-    /// lifted it: a refusal forgotten meanwhile (`sync_now`) stays forgotten.
-    /// The tag the pass read the refused file under goes with it.
-    pub(crate) fn keep_refusal(&mut self, before: &FileState, kept: &FileState) {
-        let hash = |state: &FileState| state.refused.as_ref().map(|r| r.hash.clone());
-        if hash(self) != hash(before) {
-            return;
-        }
-        let tag = self.refused.take().map(|r| r.revision);
-        self.refused = kept.refused.clone().filter(|r| Some(&r.hash) == hash(before).as_ref());
-        if let (Some(refusal), Some(tag)) = (self.refused.as_mut(), tag) {
-            refusal.revision = tag;
-        }
-    }
-
-    /// Whether `synckit.json` holds the same for both: revisions live in
-    /// memory only. The fields it holds are the ones serde saves.
-    pub(crate) fn saved_alike(&self, other: &FileState) -> bool {
-        let saved = |f: &FileState| (f.hash.clone(), f.mark.clone(), f.refused.as_ref().map(|r| (r.hash.clone(), r.reason.clone())));
-        saved(self) == saved(other)
-    }
-}
-
-/// A remote file the app's `verify` refused.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct Refusal {
-    /// The refused file's SHA-256, hex.
-    #[serde(rename = "refused")]
-    pub hash: String,
-    /// Why, in the app's words: every pass that meets the refusal fails with
-    /// it. `None` in a state file from before reasons were kept.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reason: Option<String>,
-    /// The store's strong tag of the refused file, from the read that `verify`
-    /// or a later pass saw: while the store names the file so, a pass reads
-    /// nothing. In memory only, like `FileState::revision`.
-    #[serde(skip)]
-    pub revision: Option<Revision>,
-}
-
-impl Refusal {
-    /// The failure of a pass that meets this refusal.
-    fn error(&self) -> StoreError {
+    /// The failure of a pass that meets the refusal.
+    fn refusal(&self) -> StoreError {
         StoreError::data(self.reason.as_deref().unwrap_or("The file in the store was refused before and has not changed since."))
     }
 }
@@ -274,18 +238,21 @@ fn conditional(store: &dyn Store) -> Result<(), StoreError> {
 /// store names it by the strong tag of the last sync, and the local file did
 /// not change either. A local change is uploaded only after a read: a strong
 /// tag made of a time to the second and the size can miss another device's
-/// write. A linked file refused under the tag the store still names fails
+/// write. A refused file the store names by the tag it was read under fails
 /// with the refusal, whatever the local file did: it is never written over,
-/// so a local change waits for it.
+/// so a local change waits for it. A file not linked yet is always read: it
+/// is the person's question (`Differs`), refused or not.
 pub(crate) fn unchanged(store: &dyn Store, path: &str, state: &FileState, hooks: &dyn FileHooks) -> Result<bool, StoreError> {
-    if let Some(refusal) = &state.refused {
-        // A file not linked yet is the person's question (`Differs`), refused or not.
-        if state.hash.is_some() && refusal.revision.is_some() && store.revision(path)? == refusal.revision {
-            return Err(refusal.error());
-        }
+    let (Some(_), Some(kept)) = (&state.hash, &state.revision) else {
         return Ok(false);
+    };
+    if state.refused.is_some() {
+        return match store.revision(path)?.as_ref() == Some(kept) {
+            true => Err(state.refusal()),
+            false => Ok(false),
+        };
     }
-    let (Some(kept), Some(mark)) = (&state.revision, &state.mark) else {
+    let Some(mark) = &state.mark else {
         return Ok(false);
     };
     Ok(!hooks.local_changed_since(mark) && store.revision(path)?.as_ref() == Some(kept))
@@ -352,20 +319,18 @@ fn put(store: &dyn Store, path: &str, state: &mut FileState, local: Local, when:
 /// Whether the app's `verify` accepts a remote file now; `false` when it
 /// cannot check it now, and `Data` when it refuses it, now or before.
 fn check(state: &mut FileState, hooks: &dyn FileHooks, remote: &Remote) -> Result<bool, StoreError> {
-    // The tag comes from the read of these bytes, so it names exactly what was refused.
-    let tag = trusted(remote.revision.clone());
-    if let Some(refusal) = state.refused.as_mut().filter(|r| r.hash == remote.hash) {
-        refusal.revision = tag;
-        return Err(refusal.error());
+    // The tag of this read names the refused bytes: while the store names
+    // them so, a pass reads nothing.
+    if state.refused.as_ref() == Some(&remote.hash) {
+        state.revision = trusted(remote.revision.clone());
+        return Err(state.refusal());
     }
     match hooks.verify(&remote.bytes) {
         Verdict::Accept => Ok(true),
         Verdict::Defer => Ok(false),
         Verdict::Refuse(why) => {
-            let refusal = Refusal { hash: remote.hash.clone(), reason: Some(why), revision: tag };
-            let failed = refusal.error();
-            state.refused = Some(refusal);
-            Err(failed)
+            (state.refused, state.reason, state.revision) = (Some(remote.hash.clone()), Some(why), trusted(remote.revision.clone()));
+            Err(state.refusal())
         }
     }
 }
@@ -387,7 +352,7 @@ fn merge(store: &dyn Store, path: &str, state: &mut FileState, hooks: &dyn FileH
     };
     let mark = replace_local(hooks, &merged, &local.mark)?;
     // The remote file is in the local one now, and the local one holds what the store lacks.
-    *state = FileState { hash: Some(remote.hash), mark: None, refused: None, revision: None };
+    *state = FileState { hash: Some(remote.hash), ..FileState::default() };
     put(store, path, state, Local { bytes: merged, mark }, Precondition::IfMatch(remote.revision))?;
     Ok(Synced::Merged(report))
 }
@@ -729,40 +694,14 @@ b");
         assert_eq!(sync_file(&store, PATH, &mut state, &app).unwrap_err().message, "Not a file of this app.");
         assert_eq!(app.verified.get(), 1, "the same bytes are not checked again");
         assert!(unchanged(&store, PATH, &state, &app).is_err(), "the tag of that read is kept");
-    }
-
-    #[test]
-    fn a_refused_file_without_a_strong_tag_is_read() {
-        let (store, app, mut state) = linked(b"a");
-        store.plant(PATH, b"bad file");
-        assert_eq!(sync_file(&store, PATH, &mut state, &app).unwrap_err().kind, Kind::Data);
         // As after a weak tag, a start or `sync_now`.
-        state.refused.as_mut().unwrap().revision = None;
-        assert_eq!(unchanged(&store, PATH, &state, &app), Ok(false));
-    }
-
-    #[test]
-    fn a_refusal_forgotten_during_a_pass_stays_forgotten_and_a_kept_one_takes_the_passs_tag() {
-        let refusal = |revision: Option<&str>| Refusal { hash: "cd".into(), reason: Some("Not ours.".into()), revision: revision.map(|r| Revision::Strong(r.into())) };
-        let refused = |revision| FileState { hash: Some("ab".into()), refused: Some(refusal(revision)), ..FileState::default() };
-        let before = refused(Some("1"));
-        let mut failed = before.clone();
-        failed.keep_refusal(&before, &FileState { hash: Some("ab".into()), ..FileState::default() });
-        assert_eq!(failed.refused, None, "sync_now forgot it while the pass failed after a stat");
-        let mut read = refused(Some("2"));
-        read.keep_refusal(&before, &before);
-        assert_eq!(read.refused, Some(refusal(Some("2"))), "the tag of the pass's read");
-        let mut weak = refused(None);
-        weak.keep_refusal(&before, &before);
-        assert_eq!(weak.refused, Some(refusal(None)), "a read under a weak tag drops the strong one");
-        let mut lifted = FileState { hash: Some("ef".into()), ..FileState::default() };
-        lifted.keep_refusal(&before, &before);
-        assert_eq!(lifted.refused, None, "a pass that took a new file lifted it");
+        state.revision = None;
+        assert_eq!(unchanged(&store, PATH, &state, &app), Ok(false), "no strong tag: read");
     }
 
     #[test]
     fn the_revision_is_never_saved() {
-        let state = FileState { hash: Some("ab".into()), mark: Some("7".into()), refused: None, revision: Some(Revision::Strong("\"1\"".into())) };
+        let state = FileState { hash: Some("ab".into()), mark: Some("7".into()), revision: Some(Revision::Strong("\"1\"".into())), ..FileState::default() };
         assert_eq!(serde_json::to_value(&state).unwrap(), serde_json::json!({ "hash": "ab", "mark": "7" }));
     }
 
@@ -780,15 +719,12 @@ b");
 
     #[test]
     fn the_state_keeps_its_shape() {
-        let refusal = Refusal { hash: "cd".into(), reason: Some("Not ours.".into()), revision: Some(Revision::Strong("\"2\"".into())) };
-        let state = FileState { hash: Some("ab".into()), mark: Some("7".into()), refused: Some(refusal), revision: None };
+        let state = FileState { hash: Some("ab".into()), mark: Some("7".into()), refused: Some("cd".into()), reason: Some("Not ours.".into()), revision: None };
         let json = serde_json::to_value(&state).unwrap();
         assert_eq!(json, serde_json::json!({ "hash": "ab", "mark": "7", "refused": "cd", "reason": "Not ours." }));
-        let read = serde_json::from_value::<FileState>(json).unwrap();
-        assert!(read.saved_alike(&state) && read.refused.unwrap().revision.is_none(), "the tag is never saved");
+        assert_eq!(serde_json::from_value::<FileState>(json).unwrap(), state);
         assert_eq!(serde_json::to_value(FileState::default()).unwrap(), serde_json::json!({}));
         let before_reasons: FileState = serde_json::from_value(serde_json::json!({ "hash": "ab", "refused": "cd" })).unwrap();
-        assert_eq!(before_reasons.refused, Some(Refusal { hash: "cd".into(), reason: None, revision: None }));
-        assert_eq!(serde_json::from_value::<FileState>(serde_json::json!({ "hash": "ab" })).unwrap().refused, None);
+        assert_eq!((before_reasons.refused.as_deref(), before_reasons.reason), (Some("cd"), None));
     }
 }

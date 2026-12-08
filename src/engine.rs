@@ -592,22 +592,24 @@ impl Engine {
         let mut state = self.0.state.lock().unwrap();
         let kept = state.files.get(dataset).and_then(|stores| stores.get(store)).cloned().unwrap_or_default();
         if let Some(before) = before {
-            // A revision goes with the sync it names: one the pass only settled
-            // is kept while what it settled for is still there.
+            // A revision goes with the sync or the refusal it names: one the
+            // pass only settled is kept while what it settled for is still there.
             if (&file.hash, &file.mark) == (&before.hash, &before.mark) {
                 (file.hash, file.mark) = (kept.hash.clone(), kept.mark.clone());
-                let settled = file.revision != before.revision && (&kept.hash, &kept.mark) == (&before.hash, &before.mark);
+                let settled = file.revision != before.revision && (&kept.hash, &kept.mark, &kept.refused) == (&before.hash, &before.mark, &before.refused);
                 if !settled {
                     file.revision = kept.revision.clone();
                 }
             }
-            file.keep_refusal(before, &kept);
+            if (&file.refused, &file.reason) == (&before.refused, &before.reason) {
+                (file.refused, file.reason) = (kept.refused.clone(), kept.reason.clone());
+            }
         }
         if kept == file {
             return;
         }
-        // Revisions are not saved: a change to them alone writes nothing.
-        let saved = !kept.saved_alike(&file);
+        // The revision is not saved: a change to it alone writes nothing.
+        let saved = (&kept.hash, &kept.mark, &kept.refused, &kept.reason) != (&file.hash, &file.mark, &file.refused, &file.reason);
         state.files.entry(dataset.to_string()).or_default().insert(store.to_string(), file);
         forget_empty(&mut state.files);
         if saved {
@@ -623,6 +625,7 @@ impl Engine {
         let mut forgot = false;
         for file in state.files.values_mut().flat_map(|stores| stores.values_mut()) {
             file.revision = None;
+            file.reason = None;
             forgot |= file.refused.take().is_some();
         }
         if forgot {
@@ -1127,6 +1130,29 @@ mod tests {
         let asks_meanwhile = Meanwhile(&local, || engine.sync_now());
         assert_eq!(engine.sync_file("notes", &store, "notes.dat", &asks_meanwhile).unwrap_err().kind, Kind::Data);
         assert_eq!(refused(), None, "the pass did not put the refusal back");
+    }
+
+    #[test]
+    fn a_refusal_forgotten_during_a_pass_stays_forgotten() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, local) = (FakeStore::new(), LocalFile(Mutex::new(b"a".to_vec())));
+        let engine = Engine::open(dir.path(), Some("pc"), datasets(), Script::new(|_| Ok(()))).unwrap();
+        engine.sync_file("notes", &store, "notes.dat", &local).unwrap();
+        store.plant("notes.dat", b"bad");
+        assert_eq!(engine.sync_file("notes", &store, "notes.dat", &local).unwrap_err().kind, Kind::Data);
+        let kept = || engine.0.state.lock().unwrap().files["notes"]["fake"].clone();
+        let before = kept();
+        assert!(before.refused.is_some() && before.revision.is_some());
+        // A pass that failed after a stat changes nothing; `sync_now` ran meanwhile.
+        engine.sync_now();
+        engine.keep_file("notes", "fake", before.clone(), Some(&before));
+        let after = kept();
+        assert_eq!((after.refused, after.reason, after.revision), (None, None, None));
+        // One that read the refused bytes again under a new tag, likewise.
+        let mut read = before.clone();
+        read.revision = Some(crate::store::Revision::Strong("\"9\"".into()));
+        engine.keep_file("notes", "fake", read, Some(&before));
+        assert_eq!(kept().revision, None, "the refused file's tag went with its refusal");
     }
 
     #[test]
