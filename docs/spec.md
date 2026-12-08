@@ -258,7 +258,7 @@ next round (§5.3), which is the dataset's one more pass.
   (a job without a store counts for every store of its dataset); those stay for its next round. A round
   records each job's outcome as it ends and lets its dataset and store go then, not at the round's end.
 - `drain` is the one call that waits: it runs rounds of its own, and between them waits for the worker to let
-  go of a dataset and store it needs, until none of the jobs it picked may run now (done, waiting for a
+  go of a dataset and store it needs (or for work queued meanwhile), until none of the jobs it picked may run now (done, waiting for a
   retry, a stopped store, files on a metered network) or its deadline passes. No job starts after the
   deadline; one started runs to its end. What is left stays in the outbox for the next start, and the call
   returns it.

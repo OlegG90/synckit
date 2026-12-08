@@ -371,8 +371,9 @@ struct Inner {
     /// runs itself never work on the same dataset and store at once, and
     /// never wait for each other.
     running: Mutex<Vec<Job>>,
-    /// Rung when a round lets a job go, for `drain` waiting on it.
-    freed: Condvar,
+    /// Rung, with `running` held, when a round lets a job go or the outbox
+    /// may have more to run: `drain` waits on it.
+    news: Condvar,
     /// Class A passes on one dataset and store run one at a time.
     file_passes: Locks,
     woken: Mutex<bool>,
@@ -421,7 +422,7 @@ impl Engine {
             stores: Mutex::new(stores),
             reconcile: Mutex::new(reconcile),
             running: Mutex::new(Vec::new()),
-            freed: Condvar::new(),
+            news: Condvar::new(),
             file_passes: Locks::default(),
             woken: Mutex::new(false),
             bell: Condvar::new(),
@@ -619,6 +620,9 @@ impl Engine {
 
     /// Looks at the outbox now (the app came to the front, the network came back).
     pub fn wake(&self) {
+        let running = self.0.running.lock().unwrap();
+        self.0.news.notify_all();
+        drop(running);
         *self.0.woken.lock().unwrap() = true;
         self.0.bell.notify_one();
     }
@@ -637,7 +641,8 @@ impl Engine {
     /// job of a stopped store or a file job on a metered network waits too,
     /// so neither holds the call up; no job starts after `deadline`, though
     /// one started runs to its end. Returns the jobs `pick` chooses still in
-    /// the outbox, which the next start runs.
+    /// the outbox, which the next start runs; one the worker is still
+    /// running is among them until it ends.
     pub fn drain(&self, pick: impl Fn(&Job) -> bool, deadline: Instant) -> Vec<Pending> {
         loop {
             self.round_until(now_ms(), &pick, Some(deadline));
@@ -650,10 +655,10 @@ impl Engine {
             if owed.is_empty() || left.is_zero() {
                 break;
             }
-            // Jobs the worker holds: wait until it lets one go. Others (queued
-            // or let go meanwhile) run on the next turn at once.
+            // Jobs the worker holds: wait until it lets one go or more work
+            // comes. Others (queued or let go meanwhile) run on the next turn.
             if owed.iter().all(|job| running.iter().any(|r| r.overlaps(job))) {
-                drop(self.0.freed.wait_timeout(running, left).unwrap());
+                drop(self.0.news.wait_timeout(running, left).unwrap());
             }
         }
         self.0.state.lock().unwrap().outbox.iter().filter(|p| pick(&p.job)).cloned().collect()
@@ -721,13 +726,13 @@ impl Engine {
     }
 
     /// Runs every job that may run at `now` and that `pick` chooses, once,
-    /// starting none after `until`. Each outcome is recorded as it comes, and
+    /// starting none after `deadline`. Each outcome is recorded as it comes, and
     /// the job's dataset and store are let go then, for the other round. A
     /// job that panics counts as failed, so one bad job never stops the
     /// engine. A store that turns its login down holds its other jobs from
     /// then on; once a store says it is full, that round's other file jobs for
     /// it wait with it.
-    fn round_until(&self, now: u64, pick: &impl Fn(&Job) -> bool, until: Option<Instant>) {
+    fn round_until(&self, now: u64, pick: &impl Fn(&Job) -> bool, deadline: Option<Instant>) {
         let due = self.claim(now, pick);
         if due.is_empty() {
             return;
@@ -735,7 +740,7 @@ impl Engine {
         let mut results = Vec::new();
         let mut full: HashSet<String> = HashSet::new();
         for tried in &due {
-            let late = until.is_some_and(|until| Instant::now() >= until);
+            let late = deadline.is_some_and(|deadline| Instant::now() >= deadline);
             if late || tried.job.store.as_ref().is_some_and(|s| blocks(&self.store_state(s))) {
                 self.let_go(&tried.job);
                 continue;
@@ -771,8 +776,7 @@ impl Engine {
         if let Some(i) = running.iter().position(|r| r == job) {
             running.remove(i);
         }
-        drop(running);
-        self.0.freed.notify_all();
+        self.0.news.notify_all();
     }
 
     /// Updates the store's state after a job, and tells the app when it changed.
@@ -1301,6 +1305,7 @@ mod tests {
         assert_eq!(engine.outbox().len(), 1, "settled at once: only the upload is left");
         drop(held);
         busy.join().unwrap();
+        assert_eq!(handler.ran.lock().unwrap().len(), 3, "settled before it was let go: none ran twice");
     }
 
     #[test]
@@ -1319,7 +1324,7 @@ mod tests {
         drop(held);
         assert_eq!(drained.join().unwrap(), Vec::new(), "nothing is owed");
         busy.join().unwrap();
-        assert!(handler.ran.lock().unwrap().contains(&small));
+        assert_eq!(*handler.ran.lock().unwrap(), [Job::new("files", Action::Upload).key("big").store("dropbox"), small], "each ran once");
     }
 
     #[test]
@@ -1334,6 +1339,29 @@ mod tests {
         assert_eq!(owed, [Job::new("files", Action::Upload).key("big").store("dropbox"), small.clone()]);
         assert!(!handler.ran.lock().unwrap().contains(&small));
         drop(held);
+        busy.join().unwrap();
+    }
+
+    #[test]
+    fn drain_waiting_on_the_worker_runs_what_comes_meanwhile() {
+        let dir = tempfile::tempdir().unwrap();
+        let gate = Arc::new(Mutex::new(()));
+        let held = gate.lock().unwrap();
+        let (engine, handler, busy) = worker_inside_big_upload(dir.path(), &gate);
+        engine.queue([Job::new("files", Action::Download).key("small").store("dropbox")]).unwrap();
+        let closing = engine.clone();
+        let drained = std::thread::spawn(move || closing.drain(|_| true, Instant::now() + Duration::from_secs(10)));
+        let other = Job::new("files", Action::Download).key("small").store("gdrive");
+        // Queued while the drain waits on the worker: it runs before the worker lets go.
+        std::thread::sleep(Duration::from_millis(20));
+        engine.queue([other.clone()]).unwrap();
+        let give_up = Instant::now() + Duration::from_secs(5);
+        while !handler.ran.lock().unwrap().contains(&other) {
+            assert!(Instant::now() < give_up, "the drain woke for the new job");
+            std::thread::yield_now();
+        }
+        drop(held);
+        assert_eq!(drained.join().unwrap(), Vec::new());
         busy.join().unwrap();
     }
 
