@@ -110,6 +110,13 @@ pub trait Store: Send + Sync {
     fn delete(&self, path: &str, when: Precondition) -> Result<(), StoreError>;
     /// How much space is used and how much there is, if the store says.
     fn quota(&self) -> Result<Option<Quota>, StoreError>;
+    /// The revision of the file at `path` as the store names it now, without
+    /// reading the file; `None` when the store cannot say, or there is no such
+    /// file. By default the store cannot say, and the file is read.
+    fn revision(&self, path: &str) -> Result<Option<Revision>, StoreError> {
+        let _ = path;
+        Ok(None)
+    }
 }
 
 /// The most files a listing may hold (spec §8): a longer one is not an app's

@@ -1,14 +1,16 @@
 //! Class A (spec §6.1): one file kept equal with the store that holds it,
 //! merged by the app when both sides changed. SyncKit remembers, per store,
 //! the content hash of the remote file at the last sync and the app's mark of
-//! the local file then; every pass reads the remote file and decides from
-//! those whether to do nothing, upload, download or merge. A dataset of this
-//! class syncs with one store.
+//! the local file then; a pass reads the remote file and decides from those
+//! whether to do nothing, upload, download or merge. A dataset of this class
+//! syncs with one store.
 //!
-//! The remote file is told apart by its content, not by its tag: a pass reads
-//! it anyway, and a weak tag (Apache's for a file under a second old) can name
-//! two versions. An upload is conditional on the revision the pass just read,
-//! so another device's write in between is never overwritten.
+//! The remote file is told apart by its content, not by its tag: a weak tag
+//! (Apache's for a file under a second old) can name two versions. Only when
+//! the store names the version last synced by a strong tag, and the local
+//! file did not change, is the file not read at all. An upload is conditional
+//! on the revision the pass read, so another device's write in between is
+//! never overwritten.
 
 use crate::error::{Kind, StoreError};
 use crate::store::{sha256_hex, Conditional, Precondition, Revision, Store};
@@ -37,12 +39,29 @@ pub(crate) struct FileState {
     /// for it to be checked again (`sync_now`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refused: Option<String>,
+    /// The store's strong tag of the remote file at the last sync: a pass
+    /// that finds it unchanged, with the local file unchanged too, reads
+    /// nothing. A weak tag can name two versions, so it is never kept. It
+    /// lives in memory only: the first pass after a start reads the file.
+    #[serde(skip)]
+    pub revision: Option<Revision>,
 }
 
 impl FileState {
-    /// Both sides equal: the remote file with this hash, the local one with this mark.
-    fn synced(hash: String, mark: String) -> FileState {
-        FileState { hash: Some(hash), mark: Some(mark), refused: None }
+    /// Both sides equal: the remote file with this hash and revision, the
+    /// local one with this mark.
+    fn synced(hash: String, mark: String, revision: Revision) -> FileState {
+        FileState { hash: Some(hash), mark: Some(mark), refused: None, revision: trusted(revision) }
+    }
+}
+
+/// A revision a pass may trust to skip a read: a strong tag. A weak one can
+/// name two versions, and a store that names files by their hash answers no
+/// revision without reading them.
+fn trusted(revision: Revision) -> Option<Revision> {
+    match revision {
+        Revision::Strong(_) => Some(revision),
+        _ => None,
     }
 }
 
@@ -202,6 +221,18 @@ fn conditional(store: &dyn Store) -> Result<(), StoreError> {
     Ok(())
 }
 
+/// Whether a pass has nothing to do without reading the remote file: the
+/// store names it by the strong tag of the last sync, and the local file did
+/// not change either. A local change is uploaded only after a read: a strong
+/// tag made of a time to the second and the size can miss another device's
+/// write.
+pub(crate) fn unchanged(store: &dyn Store, path: &str, state: &FileState, hooks: &dyn FileHooks) -> Result<bool, StoreError> {
+    let (Some(kept), Some(mark), None) = (&state.revision, &state.mark, &state.refused) else {
+        return Ok(false);
+    };
+    Ok(!hooks.local_changed_since(mark) && store.revision(path)?.as_ref() == Some(kept))
+}
+
 /// The remote file, or `None` when the store has no such file.
 fn read_remote(store: &dyn Store, path: &str) -> Result<Option<Remote>, StoreError> {
     match store.get(path) {
@@ -225,12 +256,14 @@ fn turn(store: &dyn Store, path: &str, state: &mut FileState, hooks: &dyn FileHo
         if local.bytes != remote.bytes {
             return Ok(Synced::Differs);
         }
-        *state = FileState::synced(remote.hash, local.mark);
+        *state = FileState::synced(remote.hash, local.mark, remote.revision);
         return Ok(Synced::Nothing);
     };
     let local_changed = state.mark.as_deref().is_none_or(|mark| hooks.local_changed_since(mark));
     if remote.hash == *last {
         if !local_changed {
+            // A weak tag settles into a strong one, which the next pass may trust.
+            state.revision = trusted(remote.revision);
             return Ok(Synced::Nothing);
         }
         return upload(store, path, state, hooks, Precondition::IfMatch(remote.revision));
@@ -253,8 +286,8 @@ fn upload(store: &dyn Store, path: &str, state: &mut FileState, hooks: &dyn File
 
 /// Sends this version of the local file to the store under `when`.
 fn put(store: &dyn Store, path: &str, state: &mut FileState, local: Local, when: Precondition) -> Result<(), StoreError> {
-    store.put(path, &local.bytes, when)?;
-    *state = FileState::synced(sha256_hex(&local.bytes), local.mark);
+    let revision = store.put(path, &local.bytes, when)?;
+    *state = FileState::synced(sha256_hex(&local.bytes), local.mark, revision);
     Ok(())
 }
 
@@ -277,7 +310,7 @@ fn check(state: &mut FileState, hooks: &dyn FileHooks, remote: &Remote) -> Resul
 /// Replaces the local file, still at `mark`, with a verified remote one.
 fn download(state: &mut FileState, hooks: &dyn FileHooks, remote: Remote, mark: &str) -> Result<Synced, StoreError> {
     let mark = replace_local(hooks, &remote.bytes, mark)?;
-    *state = FileState::synced(remote.hash, mark);
+    *state = FileState::synced(remote.hash, mark, remote.revision);
     Ok(Synced::Downloaded)
 }
 
@@ -291,7 +324,7 @@ fn merge(store: &dyn Store, path: &str, state: &mut FileState, hooks: &dyn FileH
     };
     let mark = replace_local(hooks, &merged, &local.mark)?;
     // The remote file is in the local one now, and the local one holds what the store lacks.
-    *state = FileState { hash: Some(remote.hash), mark: None, refused: None };
+    *state = FileState { hash: Some(remote.hash), mark: None, refused: None, revision: None };
     put(store, path, state, Local { bytes: merged, mark }, Precondition::IfMatch(remote.revision))?;
     Ok(Synced::Merged(report))
 }
@@ -608,8 +641,37 @@ b");
     }
 
     #[test]
+    fn a_file_the_store_names_unchanged_is_not_read() {
+        let (store, app, mut state) = linked(b"a");
+        assert_eq!(unchanged(&store, PATH, &state, &app), Ok(true));
+        app.save(b"a\nb");
+        assert_eq!(unchanged(&store, PATH, &state, &app), Ok(false), "a local change is uploaded after a read");
+        assert_eq!(sync_file(&store, PATH, &mut state, &app), Ok(Synced::Uploaded));
+        store.plant(PATH, b"a\nb\nc");
+        assert_eq!(unchanged(&store, PATH, &state, &app), Ok(false), "another revision is read");
+    }
+
+    #[test]
+    fn the_revision_is_never_saved() {
+        let state = FileState { hash: Some("ab".into()), mark: Some("7".into()), refused: None, revision: Some(Revision::Strong("\"1\"".into())) };
+        assert_eq!(serde_json::to_value(&state).unwrap(), serde_json::json!({ "hash": "ab", "mark": "7" }));
+    }
+
+    #[test]
+    fn a_weak_tag_is_never_trusted_to_skip_a_read() {
+        let (store, app, mut state) = unlinked(b"a", None);
+        store.weak_tags_after_writes();
+        assert_eq!(sync_file(&store, PATH, &mut state, &app), Ok(Synced::Uploaded));
+        assert_eq!(state.revision, None);
+        assert_eq!(unchanged(&store, PATH, &state, &app), Ok(false));
+        assert_eq!(sync_file(&store, PATH, &mut state, &app), Ok(Synced::Nothing));
+        assert!(matches!(state.revision, Some(Revision::Strong(_))), "the settled tag is kept");
+        assert_eq!(unchanged(&store, PATH, &state, &app), Ok(true));
+    }
+
+    #[test]
     fn the_state_keeps_its_shape() {
-        let state = FileState { hash: Some("ab".into()), mark: Some("7".into()), refused: Some("cd".into()) };
+        let state = FileState { hash: Some("ab".into()), mark: Some("7".into()), refused: Some("cd".into()), revision: None };
         let json = serde_json::to_value(&state).unwrap();
         assert_eq!(json, serde_json::json!({ "hash": "ab", "mark": "7", "refused": "cd" }));
         assert_eq!(serde_json::from_value::<FileState>(json).unwrap(), state);
