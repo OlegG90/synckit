@@ -360,6 +360,10 @@ struct Inner {
     stores: Mutex<HashMap<String, StoreState>>,
     /// Datasets to compare on the next round.
     reconcile: Mutex<HashSet<String>>,
+    /// The class A files (dataset, store) a pass read whole since the start
+    /// or the last `sync_now`: until then, a pass never trusts the store's
+    /// revision alone.
+    read_whole: Mutex<HashSet<(String, String)>>,
     /// The jobs a round is running now: the worker's round and one the app
     /// runs itself never take the same work, and never wait for each other.
     running: Mutex<Vec<Job>>,
@@ -408,6 +412,7 @@ impl Engine {
             state: Mutex::new(state),
             stores: Mutex::new(stores),
             reconcile: Mutex::new(reconcile),
+            read_whole: Mutex::new(HashSet::new()),
             running: Mutex::new(Vec::new()),
             woken: Mutex::new(false),
             bell: Condvar::new(),
@@ -495,6 +500,7 @@ impl Engine {
         self.0.stores.lock().unwrap().retain(|_, state| !blocks(state));
         self.keep_blocks();
         self.forget_refusals();
+        self.0.read_whole.lock().unwrap().clear();
         self.update_logged(|outbox| outbox.iter_mut().for_each(|p| p.not_before = 0));
         self.wake();
     }
@@ -515,8 +521,16 @@ impl Engine {
     /// §6.1): nothing, an upload, a download or the app's merge, decided from
     /// what SyncKit remembers of the file there, which it keeps in
     /// `synckit.json` whatever the pass returns. For the app's `run(job)`.
+    /// The first pass after the start or `sync_now` reads the remote file
+    /// whole; later ones skip reading it while the store names it unchanged.
     pub fn sync_file(&self, dataset: &str, store: &dyn Store, path: &str, hooks: &dyn FileHooks) -> Result<Synced, StoreError> {
-        self.with_file(dataset, store.id(), |state| file::sync_file(store, path, state, hooks))
+        let file = (dataset.to_string(), store.id().to_string());
+        let whole = !self.0.read_whole.lock().unwrap().contains(&file);
+        let done = self.with_file(dataset, store.id(), |state| file::sync_file(store, path, state, hooks, whole));
+        if done.is_ok() {
+            self.0.read_whole.lock().unwrap().insert(file);
+        }
+        done
     }
 
     /// Links a class A dataset's file at `path` in `store` with the local one
@@ -552,8 +566,8 @@ impl Engine {
         let mut state = self.0.state.lock().unwrap();
         let kept = state.files.get(dataset).and_then(|stores| stores.get(store)).cloned().unwrap_or_default();
         if let Some(before) = before {
-            if (&file.hash, &file.mark) == (&before.hash, &before.mark) {
-                (file.hash, file.mark) = (kept.hash.clone(), kept.mark.clone());
+            if (&file.hash, &file.mark, &file.revision) == (&before.hash, &before.mark, &before.revision) {
+                (file.hash, file.mark, file.revision) = (kept.hash.clone(), kept.mark.clone(), kept.revision.clone());
             }
             if file.refused == before.refused {
                 file.refused = kept.refused.clone();
@@ -962,6 +976,31 @@ mod tests {
         let third = Engine::open(dir.path(), None, datasets(), script).unwrap();
         assert_eq!(third.sync_file("notes", &store, "notes.dat", &local), Ok(Synced::Differs));
         assert_eq!(third.outbox().len(), 1);
+    }
+
+    #[test]
+    fn a_pass_skips_reading_an_unchanged_file_except_after_a_start_or_sync_now() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, local) = (FakeStore::new(), LocalFile(Mutex::new(b"a".to_vec())));
+        let engine = Engine::open(dir.path(), Some("pc"), datasets(), Script::new(|_| Ok(()))).unwrap();
+        assert_eq!(engine.sync_file("notes", &store, "notes.dat", &local), Ok(Synced::Uploaded));
+        let reads = store.reads();
+        assert_eq!(engine.sync_file("notes", &store, "notes.dat", &local), Ok(Synced::Nothing));
+        assert_eq!(store.reads(), reads, "the store's revision said enough");
+        *local.0.lock().unwrap() = b"b".to_vec();
+        assert_eq!(engine.sync_file("notes", &store, "notes.dat", &local), Ok(Synced::Uploaded));
+        assert_eq!((store.reads(), store.bytes("notes.dat").unwrap()), (reads, b"b".to_vec()), "uploaded unread");
+        store.plant("notes.dat", b"c");
+        assert_eq!(engine.sync_file("notes", &store, "notes.dat", &local), Ok(Synced::Downloaded), "another revision is read");
+        let reads = store.reads();
+        engine.sync_now();
+        assert_eq!(engine.sync_file("notes", &store, "notes.dat", &local), Ok(Synced::Nothing));
+        assert_eq!(store.reads(), reads + 1, "read whole after sync_now");
+        let again = Engine::open(dir.path(), None, datasets(), Script::new(|_| Ok(()))).unwrap();
+        assert_eq!(again.sync_file("notes", &store, "notes.dat", &local), Ok(Synced::Nothing));
+        assert_eq!(store.reads(), reads + 2, "read whole after a start");
+        assert_eq!(again.sync_file("notes", &store, "notes.dat", &local), Ok(Synced::Nothing));
+        assert_eq!(store.reads(), reads + 2);
     }
 
     #[test]

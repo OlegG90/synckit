@@ -218,6 +218,11 @@ impl Store for Folder {
     fn quota(&self) -> Result<Option<Quota>, StoreError> {
         Ok(None)
     }
+
+    /// A folder names a version only by reading it.
+    fn revision(&self, _path: &str) -> Result<Option<Revision>, StoreError> {
+        Ok(None)
+    }
 }
 
 #[cfg(test)]

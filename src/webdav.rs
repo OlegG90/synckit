@@ -263,6 +263,15 @@ impl Store for WebDav {
         }
     }
 
+    /// The file's ETag, from a stat.
+    fn revision(&self, path: &str) -> Result<Option<Revision>, StoreError> {
+        match self.etag(path) {
+            Ok(etag) => Ok(etag.map(|etag| Revision::from_etag(&etag))),
+            Err(e) if e.kind == Kind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
     fn quota(&self) -> Result<Option<Quota>, StoreError> {
         let body = br#"<?xml version="1.0" encoding="utf-8"?><D:propfind xmlns:D="DAV:"><D:prop><D:quota-used-bytes/><D:quota-available-bytes/></D:prop></D:propfind>"#;
         let reply = self.send("PROPFIND", "", &[("Depth", "0"), ("Content-Type", "application/xml")], body)?;
@@ -340,6 +349,16 @@ mod tests {
         assert_eq!(store.get("missing.json").unwrap_err().kind, Kind::NotFound);
         store.delete("positions-pc.json", Precondition::None).unwrap();
         assert_eq!(store.get("positions-pc.json").unwrap_err().kind, Kind::NotFound);
+    }
+
+    #[test]
+    fn a_files_revision_is_read_without_the_file() {
+        let (_dir, address) = serve();
+        let store = store(&address);
+        assert_eq!(store.revision("db.kdbx"), Ok(None), "no such file");
+        store.put("db.kdbx", b"one", Precondition::None).unwrap();
+        let (_, read) = store.get("db.kdbx").unwrap();
+        assert_eq!(store.revision("db.kdbx"), Ok(Some(read)));
     }
 
     #[test]

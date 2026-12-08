@@ -31,6 +31,8 @@ struct State {
     vanish: Vec<String>,
     /// Every write and delete that reached the files.
     writes: Vec<String>,
+    /// How many files were read.
+    reads: usize,
     /// The last revision given.
     revision: u64,
     /// A write answers with a weak tag, as Apache does for a file under a
@@ -117,6 +119,11 @@ impl FakeStore {
         self.state().files.get(path).map(|(bytes, _)| bytes.clone())
     }
 
+    /// How many files were read so far.
+    pub fn reads(&self) -> usize {
+        self.state().reads
+    }
+
     /// The paths written or deleted so far, in order.
     pub fn writes(&self) -> Vec<String> {
         self.state().writes.clone()
@@ -163,6 +170,7 @@ impl Store for FakeStore {
     fn get(&self, path: &str) -> Result<(Vec<u8>, Revision), StoreError> {
         let mut state = self.state();
         state.fault(Op::Get)?;
+        state.reads += 1;
         match state.files.get(path) {
             Some((bytes, revision)) => Ok((bytes.clone(), tag(*revision))),
             None => Err(StoreError::not_found(format!("{path} is not in the fake store"))),

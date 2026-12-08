@@ -2,9 +2,11 @@
 //! underneath. Paths are relative to the store's root, with `/` between parts.
 
 use crate::error::StoreError;
+use serde::{Deserialize, Serialize};
 
 /// What a store says identifies a version of a file.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum Revision {
     /// A tag the store compares strongly: an ETag, Dropbox's `rev`, Drive's `version`.
     Strong(String),
@@ -110,6 +112,13 @@ pub trait Store: Send + Sync {
     fn delete(&self, path: &str, when: Precondition) -> Result<(), StoreError>;
     /// How much space is used and how much there is, if the store says.
     fn quota(&self) -> Result<Option<Quota>, StoreError>;
+    /// The revision of the file at `path` as the store names it now, without
+    /// reading the file; `None` when the store cannot say, or there is no such
+    /// file. By default, the revision its folder's listing gives.
+    fn revision(&self, path: &str) -> Result<Option<Revision>, StoreError> {
+        let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
+        Ok(self.list(dir)?.into_iter().find(|entry| entry.name == name).and_then(|entry| entry.revision))
+    }
 }
 
 /// The most files a listing may hold (spec §8): a longer one is not an app's
