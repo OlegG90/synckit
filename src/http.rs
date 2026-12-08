@@ -250,11 +250,14 @@ pub(crate) mod tests {
         }
     }
 
-    /// Serves each connection's request with the answer `answer` gives for its
-    /// request line, and returns the server's address.
     /// A server on a free local port that gives each request, read whole,
     /// the answer `answer` makes from its first line.
     pub(crate) fn serve(answer: impl Fn(&str) -> String + Send + 'static) -> String {
+        serve_requests(move |line, _| answer(line))
+    }
+
+    /// The same, with the answer made from the first line and the body.
+    pub(crate) fn serve_requests(answer: impl Fn(&str, &[u8]) -> String + Send + 'static) -> String {
         use std::io::{BufRead, BufReader, Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = format!("http://{}", listener.local_addr().unwrap());
@@ -272,8 +275,9 @@ pub(crate) mod tests {
                     }
                     header.clear();
                 }
-                let _ = reader.read_exact(&mut vec![0; length]);
-                let _ = (&stream).write_all(answer(&line).as_bytes());
+                let mut body = vec![0; length];
+                let _ = reader.read_exact(&mut body);
+                let _ = (&stream).write_all(answer(&line, &body).as_bytes());
             }
         });
         address
