@@ -370,15 +370,30 @@ struct Inner {
     /// The jobs a round is running now: the worker's round and one the app
     /// runs itself never work on the same dataset and store at once, and
     /// never wait for each other.
-    running: Mutex<Vec<Job>>,
-    /// Rung, with `running` held, when a round lets a job go or the outbox
-    /// may have more to run: `drain` waits on it.
+    running: Mutex<Running>,
+    /// Rung when `running` counts a change: `drain` waits on it.
     news: Condvar,
     /// Class A passes on one dataset and store run one at a time.
     file_passes: Locks,
     woken: Mutex<bool>,
     bell: Condvar,
     stopping: AtomicBool,
+}
+
+/// The jobs rounds are running now, and how many times since the start a
+/// round let one go or the outbox may have got more to run.
+#[derive(Default)]
+struct Running {
+    jobs: Vec<Job>,
+    changes: u64,
+}
+
+impl Running {
+    /// Counts a change, and tells a `drain` waiting for one.
+    fn changed(&mut self, news: &Condvar) {
+        self.changes += 1;
+        news.notify_all();
+    }
 }
 
 /// The running engine; clones share it.
@@ -421,7 +436,7 @@ impl Engine {
             state: Mutex::new(state),
             stores: Mutex::new(stores),
             reconcile: Mutex::new(reconcile),
-            running: Mutex::new(Vec::new()),
+            running: Mutex::default(),
             news: Condvar::new(),
             file_passes: Locks::default(),
             woken: Mutex::new(false),
@@ -620,9 +635,7 @@ impl Engine {
 
     /// Looks at the outbox now (the app came to the front, the network came back).
     pub fn wake(&self) {
-        let running = self.0.running.lock().unwrap();
-        self.0.news.notify_all();
-        drop(running);
+        self.0.running.lock().unwrap().changed(&self.0.news);
         *self.0.woken.lock().unwrap() = true;
         self.0.bell.notify_one();
     }
@@ -644,24 +657,15 @@ impl Engine {
     /// the outbox, which the next start runs; one the worker is still
     /// running is among them until it ends.
     pub fn drain(&self, pick: impl Fn(&Job) -> bool, deadline: Instant) -> Vec<Pending> {
-        loop {
-            self.round_until(now_ms(), &pick, Some(deadline));
-            let files_allowed = self.files_allowed(&pick);
-            let blocked = self.blocked();
-            let now = now_ms();
-            let running = self.0.running.lock().unwrap();
-            let owed: Vec<Job> = self.0.state.lock().unwrap().outbox.iter().filter(|p| self.runnable(p, now, files_allowed, &blocked) && pick(&p.job)).map(|p| p.job.clone()).collect();
+        while let Some(seen) = self.round_until(now_ms(), &pick, Some(deadline)) {
             let left = deadline.saturating_duration_since(Instant::now());
-            if owed.is_empty() || left.is_zero() {
+            if left.is_zero() {
                 break;
             }
-            // Jobs the worker holds: wait until it lets one go or more work
-            // comes. Others (queued or let go meanwhile) run on the next turn.
-            if owed.iter().all(|job| running.iter().any(|r| r.overlaps(job))) {
-                drop(self.0.news.wait_timeout(running, left).unwrap());
-            }
+            let running = self.0.running.lock().unwrap();
+            drop(self.0.news.wait_timeout_while(running, left, |r| r.changes == seen).unwrap());
         }
-        self.0.state.lock().unwrap().outbox.iter().filter(|p| pick(&p.job)).cloned().collect()
+        self.outbox().into_iter().filter(|p| pick(&p.job)).collect()
     }
 
     /// Stops the worker after the round it is in.
@@ -701,11 +705,13 @@ impl Engine {
 
     /// Takes the jobs that may run at `now` and that `pick` chooses, leaving
     /// out those on a dataset and store another round is working on: they
-    /// stay for the next round.
-    fn claim(&self, now: u64, pick: &impl Fn(&Job) -> bool) -> Vec<Pending> {
+    /// stay for the next round. Also says whether it left one out, and the
+    /// count of changes when it looked.
+    fn claim(&self, now: u64, pick: &impl Fn(&Job) -> bool) -> (Vec<Pending>, bool, u64) {
         let files_allowed = self.files_allowed(pick);
         let blocked = self.blocked();
         let mut running = self.0.running.lock().unwrap();
+        let mut held = false;
         let due: Vec<Pending> = self
             .0
             .state
@@ -713,11 +719,16 @@ impl Engine {
             .unwrap()
             .outbox
             .iter()
-            .filter(|p| self.runnable(p, now, files_allowed, &blocked) && pick(&p.job) && !running.iter().any(|r| r.overlaps(&p.job)))
+            .filter(|p| self.runnable(p, now, files_allowed, &blocked) && pick(&p.job))
+            .filter(|p| {
+                let busy = running.jobs.iter().any(|r| r.overlaps(&p.job));
+                held |= busy;
+                !busy
+            })
             .cloned()
             .collect();
-        running.extend(due.iter().map(|p| p.job.clone()));
-        due
+        running.jobs.extend(due.iter().map(|p| p.job.clone()));
+        (due, held, running.changes)
     }
 
     /// Runs every job that may run at `now` and that `pick` chooses, once.
@@ -731,11 +742,13 @@ impl Engine {
     /// job that panics counts as failed, so one bad job never stops the
     /// engine. A store that turns its login down holds its other jobs from
     /// then on; once a store says it is full, that round's other file jobs for
-    /// it wait with it.
-    fn round_until(&self, now: u64, pick: &impl Fn(&Job) -> bool, deadline: Option<Instant>) {
-        let due = self.claim(now, pick);
+    /// it wait with it. Returns, unless it found nothing to run or to wait
+    /// for, the count of changes when it looked: once that count moves, there
+    /// may be more to run.
+    fn round_until(&self, now: u64, pick: &impl Fn(&Job) -> bool, deadline: Option<Instant>) -> Option<u64> {
+        let (due, held, seen) = self.claim(now, pick);
         if due.is_empty() {
-            return;
+            return held.then_some(seen);
         }
         let mut results = Vec::new();
         let mut full: HashSet<String> = HashSet::new();
@@ -768,15 +781,16 @@ impl Engine {
         if !results.is_empty() {
             self.0.handler.ran(&results);
         }
+        Some(seen)
     }
 
     /// Lets the other round take a job's dataset and store again.
     fn let_go(&self, job: &Job) {
         let mut running = self.0.running.lock().unwrap();
-        if let Some(i) = running.iter().position(|r| r == job) {
-            running.remove(i);
+        if let Some(i) = running.jobs.iter().position(|r| r == job) {
+            running.jobs.remove(i);
         }
-        self.0.news.notify_all();
+        running.changed(&self.0.news);
     }
 
     /// Updates the store's state after a job, and tells the app when it changed.
