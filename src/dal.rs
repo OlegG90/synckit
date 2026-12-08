@@ -26,9 +26,6 @@ pub(crate) fn error(e: opendal::Error, label: &str, what: &str, denied: Kind) ->
     let kind = match e.kind() {
         ErrorKind::NotFound => Kind::NotFound,
         ErrorKind::PermissionDenied => denied,
-        // OpenDAL gives a 401 as an unexpected answer; its status is in the
-        // response it keeps in the error's context.
-        _ if said.contains("status: 401") => Kind::SignIn,
         ErrorKind::RateLimited => Kind::RateLimited { after: None },
         ErrorKind::ConditionNotMatch | ErrorKind::AlreadyExists => Kind::Changed,
         ErrorKind::Unsupported | ErrorKind::ConfigInvalid => Kind::Unsupported,
@@ -53,8 +50,6 @@ mod tests {
     fn failures_are_sorted_into_the_store_kinds() {
         assert_eq!(kind(opendal::Error::new(ErrorKind::NotFound, "gone"), Kind::SignIn), Kind::NotFound);
         assert_eq!(kind(opendal::Error::new(ErrorKind::PermissionDenied, "403"), Kind::Forbidden), Kind::Forbidden);
-        let refused = opendal::Error::new(ErrorKind::Unexpected, "").with_context("response", "Parts { status: 401, version: HTTP/1.1 }");
-        assert_eq!(kind(refused, Kind::Forbidden), Kind::SignIn, "a login turned down");
         assert_eq!(kind(opendal::Error::new(ErrorKind::PermissionDenied, "403"), Kind::Busy), Kind::Busy, "a folder's file in use");
         assert_eq!(kind(opendal::Error::new(ErrorKind::RateLimited, "429"), Kind::SignIn), Kind::RateLimited { after: None });
         assert_eq!(kind(opendal::Error::new(ErrorKind::ConditionNotMatch, "412"), Kind::SignIn), Kind::Changed);

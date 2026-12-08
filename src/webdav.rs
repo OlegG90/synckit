@@ -85,9 +85,19 @@ impl WebDav {
         http::send(method, &self.url_of(path), &all, body)
     }
 
-    /// An OpenDAL failure as a store failure.
+    /// An OpenDAL failure as a store failure: a 403 is a login that may not
+    /// do this, a 401 a login turned down.
     fn error(what: &str) -> impl Fn(opendal::Error) -> StoreError + '_ {
-        move |e| dal::error(e, "WebDAV", what, Kind::Forbidden)
+        move |e| {
+            // OpenDAL gives a 401 as an unexpected answer; its status is only
+            // in the response it keeps in the error's context.
+            let turned_down = e.to_string().contains("status: 401");
+            let failed = dal::error(e, "WebDAV", what, Kind::Forbidden);
+            match turned_down {
+                true => StoreError { kind: Kind::SignIn, ..failed },
+                false => failed,
+            }
+        }
     }
 
     /// The file's current ETag, if the server gives one.
@@ -368,26 +378,8 @@ mod tests {
 
     /// A server on a free local port that answers every request with `status`.
     fn refusing(status: u16) -> String {
-        use std::io::{BufRead, BufReader, Read, Write};
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = format!("http://{}/sync", listener.local_addr().unwrap());
-        std::thread::spawn(move || {
-            for mut stream in listener.incoming().flatten() {
-                // The whole request is read first: closing on an unread body resets the connection.
-                let mut request = BufReader::new(&stream);
-                let mut length = 0;
-                let mut line = String::new();
-                while request.read_line(&mut line).is_ok_and(|n| n > 0) && line != "\r\n" {
-                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                        length = value.trim().parse().unwrap_or(0);
-                    }
-                    line.clear();
-                }
-                let _ = request.read_exact(&mut vec![0; length]);
-                let _ = write!(stream, "HTTP/1.1 {status} No\r\nContent-Length: 2\r\nConnection: close\r\n\r\nno");
-            }
-        });
-        address
+        let server = crate::http::tests::serve(move |_| format!("HTTP/1.1 {status} No\r\nContent-Length: 2\r\nConnection: close\r\n\r\nno"));
+        format!("{server}/sync")
     }
 
     #[test]

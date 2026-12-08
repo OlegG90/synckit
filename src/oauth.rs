@@ -115,7 +115,7 @@ impl Provider {
         let what = format!("{} login", self.label);
         match reply.status {
             200 => Ok(reply.body),
-            400 | 401 | 403 => Err(http::failed(Kind::SignIn, &what, &reply)),
+            400 | 401 | 403 => Err(http::failed(Kind::SignIn, &what, reply.status, &String::from_utf8_lossy(&reply.body))),
             _ => Err(http::from_reply(&what, &reply)),
         }
     }

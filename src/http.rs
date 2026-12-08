@@ -140,13 +140,13 @@ pub fn from_reply(what: &str, reply: &Reply) -> StoreError {
         507 => Kind::Full,
         status => Kind::Http { status },
     };
-    failed(kind, what, reply)
+    failed(kind, what, reply.status, &said)
 }
 
 /// An answer that is not a success as a failure of `kind`: "<what> failed
 /// (status): <what the server said>".
-pub(crate) fn failed(kind: Kind, what: &str, reply: &Reply) -> StoreError {
-    StoreError::new(kind, format!("{what} failed ({}): {}{}", reply.status, kind.preface(), String::from_utf8_lossy(&reply.body).trim()))
+pub(crate) fn failed(kind: Kind, what: &str, status: u16, said: &str) -> StoreError {
+    StoreError::new(kind, format!("{what} failed ({status}): {}{}", kind.preface(), said.trim()))
 }
 
 /// Why a request got no answer, sorted and said in plain words.
@@ -211,7 +211,7 @@ pub fn plain_http_allowed(host: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn reply(status: u16) -> Reply {
@@ -224,7 +224,7 @@ mod tests {
         let forbidden = from_reply("WebDAV upload", &reply(403));
         assert_eq!(forbidden.kind, Kind::Forbidden);
         assert_eq!(forbidden.message, "WebDAV upload failed (403): the login is accepted, but it may not do this here. nope");
-        let said = |body: &str| from_reply("PUT", &Reply { status: 403, body: body.as_bytes().to_vec(), etag: None, retry_after: None }).kind;
+        let said = |body: &str| from_reply("PUT", &Reply { body: body.into(), retry_after: None, ..reply(403) }).kind;
         assert_eq!(said(r#"{"error":{"errors":[{"reason":"insufficientScopes"}]}}"#), Kind::SignIn, "a token without the scopes");
         assert_eq!(said(r#"{"error":{"details":[{"reason":"ACCESS_TOKEN_SCOPE_INSUFFICIENT"}]}}"#), Kind::SignIn);
         assert_eq!(said(r#"{"error_summary":"missing_scope/"}"#), Kind::SignIn);
@@ -252,8 +252,10 @@ mod tests {
 
     /// Serves each connection's request with the answer `answer` gives for its
     /// request line, and returns the server's address.
-    fn serve(answer: impl Fn(&str) -> String + Send + 'static) -> String {
-        use std::io::{BufRead, BufReader, Write};
+    /// A server on a free local port that gives each request, read whole,
+    /// the answer `answer` makes from its first line.
+    pub(crate) fn serve(answer: impl Fn(&str) -> String + Send + 'static) -> String {
+        use std::io::{BufRead, BufReader, Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = format!("http://{}", listener.local_addr().unwrap());
         std::thread::spawn(move || {
@@ -261,10 +263,16 @@ mod tests {
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
                 let mut line = String::new();
                 reader.read_line(&mut line).unwrap();
+                // The body is read too: closing on an unread body resets the connection.
+                let mut length = 0;
                 let mut header = String::new();
                 while reader.read_line(&mut header).is_ok_and(|n| n > 2) {
+                    if let Some(value) = header.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = value.trim().parse().unwrap_or(0);
+                    }
                     header.clear();
                 }
+                let _ = reader.read_exact(&mut vec![0; length]);
                 let _ = (&stream).write_all(answer(&line).as_bytes());
             }
         });
