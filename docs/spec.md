@@ -224,7 +224,8 @@ SyncKit wraps it as a one-file store with `Hash` revisions.
 | `sync_now()` from the app | every dataset, every store, back-off and blocks ignored once; class A files `verify` refused are checked again on their next pass |
 | `wake()` from the app (a window came to the front) | due jobs |
 | `request_reconcile(dataset)` from the app (a scan found new books) | that dataset's reconcile |
-| `run_now(pick)` from the app (the last window closing) | the jobs `pick` chooses, at once and in the caller's thread |
+| `run_now(pick)` from the app | the jobs `pick` chooses, at once and in the caller's thread |
+| `drain(pick, deadline)` from the app (the last window closing) | the jobs `pick` chooses, in the caller's thread, waiting for the worker where it holds their dataset and store, until none of them may run now or the deadline passes; returns those still owed |
 | reconcile timer (per dataset, `reconcile_every`, off when unset) | compares local and remote state (class C / D) and queues what is missing |
 | the worker's minute | due jobs (a metered network turning unmetered is noticed here) |
 | poll timer (per store) | not built: no app needs it yet |
@@ -254,7 +255,13 @@ next round (§5.3), which is the dataset's one more pass.
   was full.
 - The worker's round and a round the app runs itself (`run_now`) never wait for each other: while one of
   them runs a job, the other leaves out every job of the same dataset and store, whatever its action or key
-  (a job without a store counts for every store of its dataset); those stay for its next round.
+  (a job without a store counts for every store of its dataset); those stay for its next round. A round
+  records each job's outcome as it ends and lets its dataset and store go then, not at the round's end.
+- `drain` is the one call that waits: it runs rounds of its own, and between them waits for the worker to let
+  go of a dataset and store it needs (or for work queued meanwhile), until none of the jobs it picked may run now (done, waiting for a
+  retry, a stopped store, files on a metered network) or its deadline passes. No job starts after the
+  deadline; one started runs to its end. What is left stays in the outbox for the next start, and the call
+  returns it.
 - `NotConnected` is done, not failed: there is nothing to sync with.
 
 ### 5.4 Network policy
@@ -464,7 +471,8 @@ trait Platform: Send + Sync {
 - Credential keys are the app's: each store is given its key (`CloudSetup.credential_key`), and SyncKit
   enforces nothing. A new app namespaces them, `<app>:synckit:<store>:<account>`, so two apps under one
   Windows user never meet; apps that already keep tokens under their own names keep those (§10).
-- Android background work (WorkManager) is the app's: it calls the engine's `run_now` from its worker.
+- Android background work (WorkManager) is the app's: it calls the engine's `run_now` from its worker, or
+  `drain` with a deadline that fits the worker's time.
 
 ### 7.3 API (shape)
 
@@ -475,7 +483,8 @@ engine.queue(jobs);                                    // the app's own jobs
 engine.sync_now();
 engine.unblock("webdav");                              // a store connected again
 engine.store_state("webdav");
-engine.run_now(|job| job.action == Action::Push);      // the last window closing: push what is owed now
+engine.run_now(|job| job.action == Action::Push);      // push what may go now; never waits
+let owed = engine.drain(|job| job.action == Action::Push, deadline);  // the last window closing
 engine.stop();
 
 let synced = engine.sync_file("notes", &store, "notes.dat", &hooks)?;  // class A, in the app's run(job)
