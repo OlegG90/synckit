@@ -113,6 +113,12 @@ impl Login {
         Ok(access)
     }
 
+    /// Takes an access token as if a refresh had just handed it out.
+    #[cfg(test)]
+    pub(crate) fn assume(&self, access: &str) {
+        self.tokens.keep(&Secret::new(access), 3600);
+    }
+
     /// The `Authorization` header for a request, wiped when dropped.
     pub(crate) fn bearer(&self) -> Result<Secret, StoreError> {
         Ok(Secret::new(format!("Bearer {}", self.access()?.expose())))
