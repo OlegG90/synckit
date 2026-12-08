@@ -65,7 +65,8 @@ pub enum Verdict {
     /// until it changes or the person asks for it to be checked again.
     Refuse(String),
     /// The app cannot check the file now (its data is locked): the pass
-    /// stops as `Deferred`, and nothing is recorded against the file.
+    /// stops as `Deferred`, nothing is recorded against the file, and it runs
+    /// again when the app calls `changed` or `sync_now`.
     Defer,
 }
 
@@ -111,8 +112,7 @@ pub enum Synced {
     /// Both sides changed: the app merged them, and the merge was saved and
     /// uploaded. The app's report of the merge.
     Merged(Value),
-    /// Both sides changed, or the remote one did, and the app could not
-    /// check or merge it now.
+    /// The app could not check or merge the remote file now.
     Deferred,
     /// The file is not linked yet and the store holds a different one: which
     /// to keep is the person's question, answered with `link_file`.
@@ -321,7 +321,7 @@ mod tests {
         saves: Cell<u32>,
         locked: Cell<bool>,
         /// The app cannot check a remote file now.
-        unreadable: Cell<bool>,
+        cannot_check: Cell<bool>,
         merges: Cell<u32>,
         verified: Cell<u32>,
         /// Run once when the local file is next read: another device writing meanwhile.
@@ -367,7 +367,7 @@ mod tests {
         }
 
         fn verify(&self, remote: &[u8]) -> Verdict {
-            if self.unreadable.get() {
+            if self.cannot_check.get() {
                 return Verdict::Defer;
             }
             self.verified.set(self.verified.get() + 1);
@@ -490,7 +490,7 @@ mod tests {
     fn an_app_that_cannot_check_a_remote_file_now_defers_without_refusing_it() {
         let (store, app, mut state) = linked(b"a");
         store.plant(PATH, b"a\nc");
-        app.unreadable.set(true);
+        app.cannot_check.set(true);
         let before = state.clone();
         assert_eq!(sync_file(&store, PATH, &mut state, &app), Ok(Synced::Deferred), "a download");
         app.save(b"a\nb");
@@ -498,12 +498,12 @@ mod tests {
         assert_eq!(state, before, "nothing recorded against the file");
         assert_eq!(app.local(), b"a\nb");
         let (unlinked_store, unlinked_app, mut unlinked_state) = unlinked(b"a", Some(b"c"));
-        unlinked_app.unreadable.set(true);
+        unlinked_app.cannot_check.set(true);
         for how in [Link::UseRemote, Link::Merge] {
             assert_eq!(link_file(&unlinked_store, PATH, &mut unlinked_state, &unlinked_app, how), Ok(Synced::Deferred), "{how:?}");
         }
         assert_eq!(unlinked_app.local(), b"a");
-        app.unreadable.set(false);
+        app.cannot_check.set(false);
         assert!(matches!(sync_file(&store, PATH, &mut state, &app), Ok(Synced::Merged(_))));
     }
 

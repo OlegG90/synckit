@@ -303,11 +303,12 @@ For data that is one file with a format-defined merge (KDBX).
   (or checked) again until its content changes or the person asks for it with `sync_now`, and is never
   overwritten by a pass. A refusal can come from the app's state rather than the file (it opens only with a
   secret the person has not given yet), so, like a blocked store, it waits for the person: `sync_now` has
-  every refused file checked again, and one `verify` still refuses is refused again.
+  every refused file checked again, and one `verify` still refuses is refused again. A refusal fails the job
+  as `Data`, so the pass that checks it again is the one the app's `changed` or reconcile queues next.
 - **Hooks** (`trait FileHooks`): `read_local() -> Local { bytes, mark }`, `local_changed_since(mark)`,
   `verify(bytes) -> Verdict`, where `Verdict` is `Accept`, `Refuse(reason)` or **`Defer`** (the app cannot
-  check the file now — its data is locked: the pass ends as `Deferred` and nothing is recorded against the
-  file), `merge(local, remote) -> Merge`, where `Merge` is `Done(bytes, report)` or **`Defer`** (the app
+  check the file now — its data is locked: the pass ends as `Deferred`, nothing is recorded against the
+  file, and it waits until the app calls `changed` or `sync_now`), `merge(local, remote) -> Merge`, where `Merge` is `Done(bytes, report)` or **`Defer`** (the app
   cannot merge now: the job waits until the app calls `changed` or `sync_now`), and `replace_local(bytes, mark) -> Option<mark>`, which saves a verified download or a merge
   only while the local file is still at `mark`; `None` (the person saved meanwhile) makes the pass decide
   again, so a local save is never replaced unseen. A mark is the app's string for a version of its local
