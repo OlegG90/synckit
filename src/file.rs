@@ -33,7 +33,8 @@ pub(crate) struct FileState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mark: Option<String>,
     /// The SHA-256 of a remote file the app's `verify` refused: it is not
-    /// taken, and never written over, until it changes.
+    /// taken, and never written over, until it changes or the person asks
+    /// for it to be checked again (`sync_now`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refused: Option<String>,
 }
@@ -55,6 +56,20 @@ pub struct Local {
     pub mark: String,
 }
 
+/// What the app's `verify` says of a remote file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Verdict {
+    /// The file may replace the local one, or be merged into it.
+    Accept,
+    /// The file is not this dataset's, or cannot be read: it is not taken
+    /// until it changes or the person asks for it to be checked again.
+    Refuse(String),
+    /// The app cannot check the file now (its data is locked): the pass
+    /// stops as `Deferred`, nothing is recorded against the file, and it runs
+    /// again when the app calls `changed` or `sync_now`.
+    Defer,
+}
+
 /// What the app's merge gives.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Merge {
@@ -73,9 +88,9 @@ pub trait FileHooks {
     fn read_local(&self) -> Result<Local, String>;
     /// Whether the local file changed since the version `mark` names.
     fn local_changed_since(&self, mark: &str) -> bool;
-    /// Accepts a remote file before it may replace the local one; `Err` for a
-    /// file that is not this dataset's, or cannot be read.
-    fn verify(&self, remote: &[u8]) -> Result<(), String>;
+    /// Checks a remote file before it may replace the local one or be merged
+    /// into it.
+    fn verify(&self, remote: &[u8]) -> Verdict;
     /// Merges the local and the remote file.
     fn merge(&self, local: &[u8], remote: &[u8]) -> Merge;
     /// Replaces the local file with these bytes (a verified download, or a
@@ -97,7 +112,7 @@ pub enum Synced {
     /// Both sides changed: the app merged them, and the merge was saved and
     /// uploaded. The app's report of the merge.
     Merged(Value),
-    /// Both sides changed and the app could not merge now.
+    /// The app could not check or merge the remote file now.
     Deferred,
     /// The file is not linked yet and the store holds a different one: which
     /// to keep is the person's question, answered with `link_file`.
@@ -133,7 +148,8 @@ struct Remote {
 /// A file not linked yet is uploaded when the store has none, linked as it is
 /// when both sides are equal, and otherwise left for the person (`Differs`).
 /// A remote file `verify` refuses fails as `Data`, now and on every pass until
-/// it changes. A store without conditional writes is `Unsupported`.
+/// it changes or the person asks for it to be checked again. A store without
+/// conditional writes is `Unsupported`.
 pub(crate) fn sync_file(store: &dyn Store, path: &str, state: &mut FileState, hooks: &dyn FileHooks) -> Result<Synced, StoreError> {
     conditional(store)?;
     for _ in 0..MAX_TURNS {
@@ -159,21 +175,21 @@ pub(crate) fn link_file(store: &dyn Store, path: &str, state: &mut FileState, ho
         }
         return upload(store, path, state, hooks, Precondition::IfAbsent);
     };
+    // Keeping the local file writes over the remote one unchecked, as the person chose.
+    if how != Link::KeepLocal && !check(state, hooks, &remote)? {
+        return Ok(Synced::Deferred);
+    }
     match how {
         Link::KeepLocal => upload(store, path, state, hooks, Precondition::IfMatch(remote.revision)),
         Link::UseRemote => {
-            check(state, hooks, &remote)?;
             let local = hooks.read_local().map_err(StoreError::other)?;
             download(state, hooks, remote, &local.mark)
         }
-        Link::Merge => {
-            check(state, hooks, &remote)?;
-            match merge(store, path, state, hooks, remote) {
-                // Linked by now: the next turns are a pass's.
-                Err(e) if e.kind == Kind::Changed => sync_file(store, path, state, hooks),
-                merged => merged,
-            }
-        }
+        Link::Merge => match merge(store, path, state, hooks, remote) {
+            // Linked by now: the next turns are a pass's.
+            Err(e) if e.kind == Kind::Changed => sync_file(store, path, state, hooks),
+            merged => merged,
+        },
     }
 }
 
@@ -219,7 +235,9 @@ fn turn(store: &dyn Store, path: &str, state: &mut FileState, hooks: &dyn FileHo
         }
         return upload(store, path, state, hooks, Precondition::IfMatch(remote.revision));
     }
-    check(state, hooks, &remote)?;
+    if !check(state, hooks, &remote)? {
+        return Ok(Synced::Deferred);
+    }
     match state.mark.clone() {
         Some(mark) if !local_changed => download(state, hooks, remote, &mark),
         _ => merge(store, path, state, hooks, remote),
@@ -240,15 +258,20 @@ fn put(store: &dyn Store, path: &str, state: &mut FileState, local: Local, when:
     Ok(())
 }
 
-/// Refuses a remote file the app's `verify` refused, now or before.
-fn check(state: &mut FileState, hooks: &dyn FileHooks, remote: &Remote) -> Result<(), StoreError> {
+/// Whether the app's `verify` accepts a remote file now; `false` when it
+/// cannot check it now, and `Data` when it refuses it, now or before.
+fn check(state: &mut FileState, hooks: &dyn FileHooks, remote: &Remote) -> Result<bool, StoreError> {
     if state.refused.as_ref() == Some(&remote.hash) {
         return Err(StoreError::data("The file in the store was refused before and has not changed since."));
     }
-    hooks.verify(&remote.bytes).map_err(|why| {
-        state.refused = Some(remote.hash.clone());
-        StoreError::data(why)
-    })
+    match hooks.verify(&remote.bytes) {
+        Verdict::Accept => Ok(true),
+        Verdict::Defer => Ok(false),
+        Verdict::Refuse(why) => {
+            state.refused = Some(remote.hash.clone());
+            Err(StoreError::data(why))
+        }
+    }
 }
 
 /// Replaces the local file, still at `mark`, with a verified remote one.
@@ -294,6 +317,8 @@ mod tests {
         bytes: RefCell<Vec<u8>>,
         saves: Cell<u32>,
         locked: Cell<bool>,
+        /// The app cannot check a remote file now.
+        cannot_check: Cell<bool>,
         merges: Cell<u32>,
         verified: Cell<u32>,
         /// Run once when the local file is next read: another device writing meanwhile.
@@ -338,13 +363,16 @@ mod tests {
             self.saves.get().to_string() != mark
         }
 
-        fn verify(&self, remote: &[u8]) -> Result<(), String> {
+        fn verify(&self, remote: &[u8]) -> Verdict {
+            if self.cannot_check.get() {
+                return Verdict::Defer;
+            }
             self.verified.set(self.verified.get() + 1);
             self.person_saves_meanwhile();
             if remote.starts_with(b"bad") {
-                Err("Not a file of this app.".into())
+                Verdict::Refuse("Not a file of this app.".into())
             } else {
-                Ok(())
+                Verdict::Accept
             }
         }
 
@@ -453,6 +481,27 @@ mod tests {
         store.plant(PATH, b"a\nc");
         assert_eq!(sync_file(&store, PATH, &mut state, &app), Ok(Synced::Merged(serde_json::json!({ "lines": 3 }))));
         assert_eq!(state.refused, None);
+    }
+
+    #[test]
+    fn an_app_that_cannot_check_a_remote_file_now_defers_without_refusing_it() {
+        let (store, app, mut state) = linked(b"a");
+        store.plant(PATH, b"a\nc");
+        app.cannot_check.set(true);
+        let before = state.clone();
+        assert_eq!(sync_file(&store, PATH, &mut state, &app), Ok(Synced::Deferred), "a download");
+        app.save(b"a\nb");
+        assert_eq!(sync_file(&store, PATH, &mut state, &app), Ok(Synced::Deferred), "a merge");
+        assert_eq!(state, before, "nothing recorded against the file");
+        assert_eq!(app.local(), b"a\nb");
+        let (unlinked_store, unlinked_app, mut unlinked_state) = unlinked(b"a", Some(b"c"));
+        unlinked_app.cannot_check.set(true);
+        for how in [Link::UseRemote, Link::Merge] {
+            assert_eq!(link_file(&unlinked_store, PATH, &mut unlinked_state, &unlinked_app, how), Ok(Synced::Deferred), "{how:?}");
+        }
+        assert_eq!(unlinked_app.local(), b"a");
+        app.cannot_check.set(false);
+        assert!(matches!(sync_file(&store, PATH, &mut state, &app), Ok(Synced::Merged(_))));
     }
 
     #[test]

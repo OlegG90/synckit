@@ -337,6 +337,15 @@ fn state_after(result: &Result<(), StoreError>, now: u64, before: &StoreState) -
     })
 }
 
+/// Drops what class A remembers that is empty: a file with nothing kept is
+/// one not linked.
+fn forget_empty(files: &mut HashMap<String, HashMap<String, FileState>>) {
+    for stores in files.values_mut() {
+        stores.retain(|_, file| *file != FileState::default());
+    }
+    files.retain(|_, stores| !stores.is_empty());
+}
+
 /// Whether a store's state stops its jobs until the person acts (spec §5.3).
 fn blocks(state: &StoreState) -> bool {
     matches!(state, StoreState::SignIn { .. } | StoreState::Certificate { .. })
@@ -479,11 +488,13 @@ impl Engine {
     }
 
     /// Every dataset compared, every waiting job due, back-off ignored once,
-    /// and stores waiting for the person tried again (spec §5.2).
+    /// stores waiting for the person tried again, and class A files `verify`
+    /// refused checked again on their next pass (spec §5.2).
     pub fn sync_now(&self) {
         self.0.reconcile.lock().unwrap().extend(self.0.datasets.iter().map(|d| d.name.to_string()));
         self.0.stores.lock().unwrap().retain(|_, state| !blocks(state));
         self.keep_blocks();
+        self.forget_refusals();
         self.update_logged(|outbox| outbox.iter_mut().for_each(|p| p.not_before = 0));
         self.wake();
     }
@@ -518,36 +529,56 @@ impl Engine {
     /// Forgets what SyncKit remembers of a class A dataset's file in a store
     /// (a store disconnected, a file unlinked): the next pass links it anew.
     pub fn forget_file(&self, dataset: &str, store: &str) {
-        self.keep_file(dataset, store, FileState::default());
+        self.keep_file(dataset, store, FileState::default(), None);
     }
 
     /// Runs `pass` on what class A remembers of a dataset's file and a store,
-    /// and keeps the state it leaves.
+    /// and keeps what it changed.
     fn with_file<T>(&self, dataset: &str, store: &str, pass: impl FnOnce(&mut FileState) -> T) -> T {
-        let mut file = self.0.state.lock().unwrap().files.get(dataset).and_then(|stores| stores.get(store)).cloned().unwrap_or_default();
+        let before = self.0.state.lock().unwrap().files.get(dataset).and_then(|stores| stores.get(store)).cloned().unwrap_or_default();
+        let mut file = before.clone();
         let done = pass(&mut file);
-        self.keep_file(dataset, store, file);
+        self.keep_file(dataset, store, file, Some(&before));
         done
     }
 
     /// Keeps what class A remembers of a dataset's file and a store, saving
-    /// `synckit.json` when it changed; an empty state forgets it. A failed
+    /// `synckit.json` when it changed; an empty state forgets it. With the
+    /// state a pass started from, only what the pass changed is kept, so a
+    /// change made meanwhile (`sync_now` forgetting a refusal) stays. A failed
     /// save is logged: the next start then decides as if the last sync had
     /// not happened, which a merge puts right.
-    fn keep_file(&self, dataset: &str, store: &str, file: FileState) {
+    fn keep_file(&self, dataset: &str, store: &str, mut file: FileState, before: Option<&FileState>) {
         let mut state = self.0.state.lock().unwrap();
-        let kept = state.files.get(dataset).and_then(|stores| stores.get(store));
-        if kept.cloned().unwrap_or_default() == file {
+        let kept = state.files.get(dataset).and_then(|stores| stores.get(store)).cloned().unwrap_or_default();
+        if let Some(before) = before {
+            if (&file.hash, &file.mark) == (&before.hash, &before.mark) {
+                (file.hash, file.mark) = (kept.hash.clone(), kept.mark.clone());
+            }
+            if file.refused == before.refused {
+                file.refused = kept.refused.clone();
+            }
+        }
+        if kept == file {
             return;
         }
-        let stores = state.files.entry(dataset.to_string()).or_default();
-        if file == FileState::default() {
-            stores.remove(store);
-        } else {
-            stores.insert(store.to_string(), file);
-        }
-        state.files.retain(|_, stores| !stores.is_empty());
+        state.files.entry(dataset.to_string()).or_default().insert(store.to_string(), file);
+        forget_empty(&mut state.files);
         self.save_logged(&state);
+    }
+
+    /// Forgets which remote files of class A the app's `verify` refused, so
+    /// each is checked again: the person may have given what it needed.
+    fn forget_refusals(&self) {
+        let mut state = self.0.state.lock().unwrap();
+        let mut forgot = false;
+        for file in state.files.values_mut().flat_map(|stores| stores.values_mut()) {
+            forgot |= file.refused.take().is_some();
+        }
+        if forgot {
+            forget_empty(&mut state.files);
+            self.save_logged(&state);
+        }
     }
 
     /// Looks at the outbox now (the app came to the front, the network came back).
@@ -888,8 +919,12 @@ mod tests {
         fn local_changed_since(&self, mark: &str) -> bool {
             *self.0.lock().unwrap() != mark.as_bytes()
         }
-        fn verify(&self, _: &[u8]) -> Result<(), String> {
-            Ok(())
+        fn verify(&self, remote: &[u8]) -> crate::file::Verdict {
+            if remote.starts_with(b"bad") {
+                crate::file::Verdict::Refuse("not this app's".into())
+            } else {
+                crate::file::Verdict::Accept
+            }
         }
         fn merge(&self, _: &[u8], _: &[u8]) -> crate::file::Merge {
             crate::file::Merge::Defer
@@ -927,6 +962,48 @@ mod tests {
         let third = Engine::open(dir.path(), None, datasets(), script).unwrap();
         assert_eq!(third.sync_file("notes", &store, "notes.dat", &local), Ok(Synced::Differs));
         assert_eq!(third.outbox().len(), 1);
+    }
+
+    #[test]
+    fn sync_now_has_a_refused_file_checked_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, local) = (FakeStore::new(), LocalFile(Mutex::new(b"a".to_vec())));
+        let engine = Engine::open(dir.path(), Some("pc"), datasets(), Script::new(|_| Ok(()))).unwrap();
+        engine.sync_file("notes", &store, "notes.dat", &local).unwrap();
+        store.plant("notes.dat", b"bad");
+        assert_eq!(engine.sync_file("notes", &store, "notes.dat", &local).unwrap_err().kind, Kind::Data);
+        let refused = || -> Option<Value> {
+            let saved: Value = serde_json::from_slice(&std::fs::read(dir.path().join(STATE_FILE)).unwrap()).unwrap();
+            saved["files"]["notes"]["fake"].get("refused").cloned()
+        };
+        assert!(refused().is_some());
+        engine.sync_now();
+        assert_eq!(refused(), None, "forgotten, and saved so");
+        assert_eq!(engine.sync_file("notes", &store, "notes.dat", &local).unwrap_err().kind, Kind::Data, "checked again, and refused again");
+        assert!(refused().is_some());
+        assert_eq!(store.bytes("notes.dat").unwrap(), b"bad", "never written over");
+        // The person asks while a pass that still knows the refusal runs.
+        struct AsksMeanwhile<'a>(&'a LocalFile, &'a Engine);
+        impl FileHooks for AsksMeanwhile<'_> {
+            fn read_local(&self) -> Result<crate::file::Local, String> {
+                self.0.read_local()
+            }
+            fn local_changed_since(&self, mark: &str) -> bool {
+                self.1.sync_now();
+                self.0.local_changed_since(mark)
+            }
+            fn verify(&self, remote: &[u8]) -> crate::file::Verdict {
+                self.0.verify(remote)
+            }
+            fn merge(&self, local: &[u8], remote: &[u8]) -> crate::file::Merge {
+                self.0.merge(local, remote)
+            }
+            fn replace_local(&self, bytes: &[u8], mark: &str) -> Result<Option<String>, String> {
+                self.0.replace_local(bytes, mark)
+            }
+        }
+        assert_eq!(engine.sync_file("notes", &store, "notes.dat", &AsksMeanwhile(&local, &engine)).unwrap_err().kind, Kind::Data);
+        assert_eq!(refused(), None, "the pass did not put the refusal back");
     }
 
     #[test]
