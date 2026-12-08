@@ -4,6 +4,7 @@
 //! format come from the app (§6.5).
 
 use crate::error::{Kind, StoreError};
+use crate::lock::Locks;
 use crate::store::{Precondition, Store};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -302,37 +303,41 @@ fn drop_files<R>(store: &dyn Store, files: &[&(String, Vec<R>)]) -> Result<(), S
 /// their files go, so the merge stays the same. Returns the records that moved:
 /// the app writes its own file whole, so it keeps them too.
 pub fn forget_registers(store: &dyn Store, layout: &Layout, device: &str, format: &dyn Format<Register>, gone: &[String]) -> Result<Vec<Register>, StoreError> {
-    let files = per_file(store, layout, format)?;
-    let (forgotten, kept) = split_gone(&files, layout, gone);
-    let rest = merge_registers(kept.into_iter().cloned());
-    let moving = merge_registers(forgotten.iter().flat_map(|(_, records)| records.iter().cloned()));
-    let moving: Vec<Register> = moving.into_values().filter(|r| rest.get(&r.key).is_none_or(|have| r.beats(have))).collect();
-    if !moving.is_empty() {
-        let mut mine = own_records(store, layout, device, format)?;
-        mine.retain(|m| !moving.iter().any(|r| r.key == m.key));
-        mine.extend(moving.iter().cloned());
-        write_own(store, layout, device, format, &mine)?;
-    }
-    drop_files(store, &forgotten)?;
-    Ok(moving)
+    changing_own(store, layout, device, || {
+        let files = per_file(store, layout, format)?;
+        let (forgotten, kept) = split_gone(&files, layout, gone);
+        let rest = merge_registers(kept.into_iter().cloned());
+        let moving = merge_registers(forgotten.iter().flat_map(|(_, records)| records.iter().cloned()));
+        let moving: Vec<Register> = moving.into_values().filter(|r| rest.get(&r.key).is_none_or(|have| r.beats(have))).collect();
+        if !moving.is_empty() {
+            let mut mine = own_records(store, layout, device, format)?;
+            mine.retain(|m| !moving.iter().any(|r| r.key == m.key));
+            mine.extend(moving.iter().cloned());
+            write_own(store, layout, device, format, &mine)?;
+        }
+        drop_files(store, &forgotten)?;
+        Ok(moving)
+    })
 }
 
 /// Forgets devices in a set, when the reader asks (spec §6.6): the records
 /// only they held that win move into this device's own file, then their
 /// files go, so the set stays the same.
 pub fn forget_members(store: &dyn Store, layout: &Layout, device: &str, format: &dyn Format<Member>, gone: &[String]) -> Result<(), StoreError> {
-    let files = per_file(store, layout, format)?;
-    let (forgotten, kept) = split_gone(&files, layout, gone);
-    let rest = merge_members(kept.into_iter().cloned());
-    let moving = merge_members(forgotten.iter().flat_map(|(_, records)| records.iter().cloned()));
-    let moving: Vec<Member> = moving.into_values().filter(|r| rest.get(&r.key).is_none_or(|have| r.event_time() > have.event_time())).collect();
-    if !moving.is_empty() {
-        let mut mine = own_members(store, layout, device, format)?;
-        mine.retain(|m| !moving.iter().any(|r| r.key == m.key));
-        mine.extend(moving);
-        write_own(store, layout, device, format, &mine)?;
-    }
-    drop_files(store, &forgotten)
+    changing_own(store, layout, device, || {
+        let files = per_file(store, layout, format)?;
+        let (forgotten, kept) = split_gone(&files, layout, gone);
+        let rest = merge_members(kept.into_iter().cloned());
+        let moving = merge_members(forgotten.iter().flat_map(|(_, records)| records.iter().cloned()));
+        let moving: Vec<Member> = moving.into_values().filter(|r| rest.get(&r.key).is_none_or(|have| r.event_time() > have.event_time())).collect();
+        if !moving.is_empty() {
+            let mut mine = own_members(store, layout, device, format)?;
+            mine.retain(|m| !moving.iter().any(|r| r.key == m.key));
+            mine.extend(moving);
+            write_own(store, layout, device, format, &mine)?;
+        }
+        drop_files(store, &forgotten)
+    })
 }
 
 /// Forgets, in this device's own file, the elements whose latest event is a
@@ -340,31 +345,43 @@ pub fn forget_members(store: &dyn Store, layout: &Layout, device: &str, format: 
 /// itself once no other device's file still adds the element (or it would
 /// come back). True when the file changed.
 pub fn tidy_removals(store: &dyn Store, layout: &Layout, device: &str, format: &dyn Format<Member>, now: u64) -> Result<bool, StoreError> {
-    let files = per_file(store, layout, format)?;
-    // A broken own file stops here: it is never written over.
-    let mut mine = own_members(store, layout, device, format)?;
-    let before = mine.len();
-    let merged = merge_members(files.iter().flat_map(|(_, records)| records.iter().cloned()));
-    let own = layout.own(device);
-    let still_added = |key: &str| files.iter().filter(|(name, _)| *name != own).any(|(_, records)| records.iter().any(|r| r.key == key && r.present()));
-    mine.retain(|m| {
-        let Some(latest) = merged.get(&m.key) else { return true };
-        let old_removal = !latest.present() && latest.event_time().saturating_add(KEEP_MS) < now;
-        !old_removal || (!m.present() && still_added(&m.key))
-    });
-    if mine.len() == before {
-        return Ok(false);
-    }
-    write_own(store, layout, device, format, &mine)?;
-    Ok(true)
+    changing_own(store, layout, device, || {
+        let files = per_file(store, layout, format)?;
+        // A broken own file stops here: it is never written over.
+        let mut mine = own_members(store, layout, device, format)?;
+        let before = mine.len();
+        let merged = merge_members(files.iter().flat_map(|(_, records)| records.iter().cloned()));
+        let own = layout.own(device);
+        let still_added = |key: &str| files.iter().filter(|(name, _)| *name != own).any(|(_, records)| records.iter().any(|r| r.key == key && r.present()));
+        mine.retain(|m| {
+            let Some(latest) = merged.get(&m.key) else { return true };
+            let old_removal = !latest.present() && latest.event_time().saturating_add(KEEP_MS) < now;
+            !old_removal || (!m.present() && still_added(&m.key))
+        });
+        if mine.len() == before {
+            return Ok(false);
+        }
+        write_own(store, layout, device, format, &mine)?;
+        Ok(true)
+    })
 }
 
 /// Records a member in this device's own file: read, replaced by key, written.
 pub fn record_member(store: &dyn Store, layout: &Layout, device: &str, format: &dyn Format<Member>, member: Member) -> Result<(), StoreError> {
-    let mut mine = own_members(store, layout, device, format)?;
-    mine.retain(|m| m.key != member.key);
-    mine.push(member);
-    write_own(store, layout, device, format, &mine)
+    changing_own(store, layout, device, || {
+        let mut mine = own_members(store, layout, device, format)?;
+        mine.retain(|m| m.key != member.key);
+        mine.push(member);
+        write_own(store, layout, device, format, &mine)
+    })
+}
+
+/// Runs a change of this device's own file (read, changed, written whole)
+/// once no other change of it is running in this process: one change never
+/// writes over another's member it did not read.
+fn changing_own<T>(store: &dyn Store, layout: &Layout, device: &str, change: impl FnOnce() -> T) -> T {
+    static OWN_FILES: std::sync::OnceLock<Locks> = std::sync::OnceLock::new();
+    OWN_FILES.get_or_init(Locks::default).one_at_a_time((store.id(), &layout.own(device)), change)
 }
 
 /// Downloads a blob and checks it before it is handed over (spec §6.4): a blob
@@ -396,6 +413,19 @@ mod tests {
         let merged = registers(&store, &layout, &Json).unwrap().unwrap();
         assert_eq!(merged["a"].device, "phone");
         assert_eq!(merged["b"].device, "phone", "equal times: the greater device id");
+    }
+
+    #[test]
+    fn members_recorded_at_once_are_all_kept() {
+        let store = crate::fake::FakeStore::new();
+        let layout = Layout::of("books");
+        std::thread::scope(|s| {
+            for key in ["a", "b", "c", "d", "e", "f", "g", "h"] {
+                let (store, layout) = (&store, &layout);
+                s.spawn(move || record_member(store, layout, "pc", &Json, member(key, 1, None, "pc")).unwrap());
+            }
+        });
+        assert_eq!(own_members(&store, &layout, "pc", &Json).unwrap().len(), 8, "no change wrote over another");
     }
 
     #[test]

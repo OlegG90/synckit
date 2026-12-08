@@ -229,8 +229,8 @@ SyncKit wraps it as a one-file store with `Hash` revisions.
 | the worker's minute | due jobs (a metered network turning unmetered is noticed here) |
 | poll timer (per store) | not built: no app needs it yet |
 
-Nothing starts while a pass is running for the same dataset; a trigger in that time marks the dataset for one
-more pass.
+Nothing starts while a job is running for the same dataset and store; such a job waits in the outbox for the
+next round (§5.3), which is the dataset's one more pass.
 
 ### 5.3 Retries
 
@@ -252,8 +252,9 @@ more pass.
 - Once a store says it is `Full`, the round's other file jobs for it wait too, so a full store is asked once.
   This holds for jobs that name the store; for a job spread over the stores, only the app knows which one
   was full.
-- The worker's round and a round the app runs itself (`run_now`) never wait for each other: a job one of
-  them is running is left out of the other.
+- The worker's round and a round the app runs itself (`run_now`) never wait for each other: while one of
+  them runs a job, the other leaves out every job of the same dataset and store, whatever its action or key
+  (a job without a store counts for every store of its dataset); those stay for its next round.
 - `NotConnected` is done, not failed: there is nothing to sync with.
 
 ### 5.4 Network policy
@@ -341,7 +342,9 @@ For data that is one file with a format-defined merge (KDBX).
   longer has is reported as `Missing`, the same question.
 - **Shape.** `engine.sync_file(dataset, store, path, hooks) -> Synced` runs one pass (`Nothing`, `Uploaded`,
   `Downloaded`, `Merged(report)`, `Deferred`, `Differs`, `Missing`); `engine.link_file(…, Link)` answers the
-  question; `engine.forget_file(dataset, store)` unlinks. The app calls them from its `run(job)`. What
+  question; `engine.forget_file(dataset, store)` unlinks. The app calls them from its `run(job)`, or
+  directly; calls for one dataset and store run one at a time, each from what the last one kept, so a hook
+  must not call them for its own file. What
   SyncKit remembers is kept per dataset and store in `synckit.json`, after every pass whatever it returned,
   and written only when it changed. A pass starts again from its decision on `Changed`, up to 5 times. A
   refused remote file fails as `Data`. A store without conditional writes (the clouds, for now) answers
@@ -382,7 +385,10 @@ For membership (the books in a library, bookmarks, tags).
   app passes `scan_empty_is_suspicious` (true by default).
 - **Functions:** `members(store, layout, format)` merges every device's file (removed elements stay in the
   map, `present()` false); `own_members` reads this device's back; `record_member` replaces one element in
-  it. A broken own file is `Data` and is never written over; an app that would rather start it over handles
+  it. `record_member`, `tidy_removals` and `forget_*` read the own file, change it and write it whole, so
+  in one process they run one at a time per store and own file: none of them writes over an element another
+  of them just added. `write_own` reads nothing and takes no turn, so an app that also writes the same own
+  file whole keeps those writes apart itself. A broken own file is `Data` and is never written over; an app that would rather start it over handles
   that itself. The comparison with local elements, and the scan's safety, are the app's reconcile (§7.3).
 
 ### 6.4 Class D — blobs addressed by content
