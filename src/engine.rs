@@ -8,6 +8,7 @@
 
 use crate::error::{Kind, StoreError};
 use crate::file::{self, FileHooks, FileState, Link, Synced};
+use crate::lock::Locks;
 use crate::store::Store;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -92,6 +93,12 @@ impl Job {
     /// work: the newer replaces the waiting one (spec §5.1).
     pub fn same_work(&self, other: &Job) -> bool {
         (&self.dataset, self.action, &self.key, &self.store) == (&other.dataset, other.action, &other.key, &other.store)
+    }
+
+    /// Whether two jobs work on the same dataset in the same store, whatever
+    /// their action or key: a job without a store works in all of them.
+    fn overlaps(&self, other: &Job) -> bool {
+        self.dataset == other.dataset && (self.store.is_none() || other.store.is_none() || self.store == other.store)
     }
 }
 
@@ -361,8 +368,11 @@ struct Inner {
     /// Datasets to compare on the next round.
     reconcile: Mutex<HashSet<String>>,
     /// The jobs a round is running now: the worker's round and one the app
-    /// runs itself never take the same work, and never wait for each other.
+    /// runs itself never work on the same dataset and store at once, and
+    /// never wait for each other.
     running: Mutex<Vec<Job>>,
+    /// Class A passes on one dataset and store run one at a time.
+    files_busy: Locks,
     woken: Mutex<bool>,
     bell: Condvar,
     stopping: AtomicBool,
@@ -409,6 +419,7 @@ impl Engine {
             stores: Mutex::new(stores),
             reconcile: Mutex::new(reconcile),
             running: Mutex::new(Vec::new()),
+            files_busy: Locks::default(),
             woken: Mutex::new(false),
             bell: Condvar::new(),
             stopping: AtomicBool::new(false),
@@ -528,18 +539,23 @@ impl Engine {
 
     /// Forgets what SyncKit remembers of a class A dataset's file in a store
     /// (a store disconnected, a file unlinked): the next pass links it anew.
+    /// It waits for a pass on the same file that is running.
     pub fn forget_file(&self, dataset: &str, store: &str) {
-        self.keep_file(dataset, store, FileState::default(), None);
+        self.with_file(dataset, store, |file| *file = FileState::default());
     }
 
     /// Runs `pass` on what class A remembers of a dataset's file and a store,
-    /// and keeps what it changed.
+    /// and keeps what it changed. Passes on one file run one at a time, so
+    /// each starts from what the last one kept; a hook of the pass must not
+    /// call `sync_file`, `link_file` or `forget_file` for the same file.
     fn with_file<T>(&self, dataset: &str, store: &str, pass: impl FnOnce(&mut FileState) -> T) -> T {
-        let before = self.0.state.lock().unwrap().files.get(dataset).and_then(|stores| stores.get(store)).cloned().unwrap_or_default();
-        let mut file = before.clone();
-        let done = pass(&mut file);
-        self.keep_file(dataset, store, file, Some(&before));
-        done
+        self.0.files_busy.one_at_a_time(&format!("{dataset}\n{store}"), || {
+            let before = self.0.state.lock().unwrap().files.get(dataset).and_then(|stores| stores.get(store)).cloned().unwrap_or_default();
+            let mut file = before.clone();
+            let done = pass(&mut file);
+            self.keep_file(dataset, store, file, Some(&before));
+            done
+        })
     }
 
     /// Keeps what class A remembers of a dataset's file and a store, saving
@@ -630,7 +646,8 @@ impl Engine {
     }
 
     /// Takes the jobs that may run at `now` and that `pick` chooses, leaving
-    /// out work another round is running.
+    /// out those on a dataset and store another round is working on: they
+    /// stay for the next round.
     fn claim(&self, now: u64, pick: &impl Fn(&Job) -> bool) -> Vec<Pending> {
         let files_allowed = self.files_allowed(pick);
         let blocked = self.blocked();
@@ -642,7 +659,7 @@ impl Engine {
             .unwrap()
             .outbox
             .iter()
-            .filter(|p| self.runnable(p, now, files_allowed, &blocked) && pick(&p.job) && !running.iter().any(|r| r.same_work(&p.job)))
+            .filter(|p| self.runnable(p, now, files_allowed, &blocked) && pick(&p.job) && !running.iter().any(|r| r.overlaps(&p.job)))
             .cloned()
             .collect();
         running.extend(due.iter().map(|p| p.job.clone()));
@@ -1143,6 +1160,76 @@ mod tests {
         drop(held);
         busy.join().unwrap();
         assert!(engine.outbox().is_empty());
+    }
+
+    #[test]
+    fn a_round_leaves_out_a_dataset_and_store_the_other_round_works_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let gate = Arc::new(Mutex::new(()));
+        let held = gate.lock().unwrap();
+        let handler = Arc::new(Gated { gate: gate.clone(), ran: Mutex::default() });
+        let engine = Engine::open(dir.path(), Some("pc"), datasets(), handler.clone()).unwrap();
+        engine.queue([Job::new("files", Action::Upload).key("big").store("dropbox")]).unwrap();
+        let worker = engine.clone();
+        let busy = std::thread::spawn(move || worker.round(now_ms(), |_| true));
+        while handler.ran.lock().unwrap().is_empty() {
+            std::thread::yield_now();
+        }
+        let other_key = Job::new("files", Action::Upload).key("small").store("dropbox");
+        let every_store = Job::new("files", Action::Download).key("small");
+        let other_store = Job::new("files", Action::Download).key("small").store("gdrive");
+        engine.queue([other_key.clone(), every_store.clone(), other_store.clone()]).unwrap();
+        engine.run_now(|_| true);
+        let left: Vec<Job> = engine.outbox().into_iter().map(|p| p.job).collect();
+        assert!(left.contains(&other_key) && left.contains(&every_store), "they wait for the next round");
+        assert!(!left.contains(&other_store), "another store goes on");
+        drop(held);
+        busy.join().unwrap();
+        engine.run_now(|_| true);
+        assert!(engine.outbox().is_empty());
+    }
+
+    #[test]
+    fn passes_on_one_file_run_one_at_a_time() {
+        /// A local file whose first check of the mark waits until told.
+        struct Slow<'a>(&'a LocalFile, Mutex<Option<std::sync::mpsc::Receiver<()>>>);
+        impl FileHooks for Slow<'_> {
+            fn read_local(&self) -> Result<crate::file::Local, String> {
+                self.0.read_local()
+            }
+            fn local_changed_since(&self, mark: &str) -> bool {
+                if let Some(go) = self.1.lock().unwrap().take() {
+                    go.recv().unwrap();
+                }
+                self.0.local_changed_since(mark)
+            }
+            fn verify(&self, remote: &[u8]) -> crate::file::Verdict {
+                self.0.verify(remote)
+            }
+            fn merge(&self, local: &[u8], remote: &[u8]) -> crate::file::Merge {
+                self.0.merge(local, remote)
+            }
+            fn replace_local(&self, bytes: &[u8], mark: &str) -> Result<Option<String>, String> {
+                self.0.replace_local(bytes, mark)
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (store, local) = (FakeStore::new(), LocalFile(Mutex::new(b"a".to_vec())));
+        let engine = Engine::open(dir.path(), Some("pc"), datasets(), Script::new(|_| Ok(()))).unwrap();
+        engine.sync_file("notes", &store, "notes.dat", &local).unwrap();
+        *local.0.lock().unwrap() = b"b".to_vec();
+        let (go, wait) = std::sync::mpsc::channel();
+        let slow = Slow(&local, Mutex::new(Some(wait)));
+        std::thread::scope(|s| {
+            let first = s.spawn(|| engine.sync_file("notes", &store, "notes.dat", &slow));
+            std::thread::sleep(Duration::from_millis(50));
+            let second = s.spawn(|| engine.sync_file("notes", &store, "notes.dat", &local));
+            std::thread::sleep(Duration::from_millis(50));
+            go.send(()).unwrap();
+            assert_eq!(first.join().unwrap(), Ok(Synced::Uploaded));
+            assert_eq!(second.join().unwrap(), Ok(Synced::Nothing), "the second starts from what the first kept");
+        });
+        assert_eq!(engine.sync_file("notes", &store, "notes.dat", &local), Ok(Synced::Nothing));
     }
 
     #[test]

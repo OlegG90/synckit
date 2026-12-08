@@ -8,6 +8,7 @@ mod classes;
 mod engine;
 mod error;
 mod file;
+mod lock;
 mod platform;
 mod secret;
 mod store;
