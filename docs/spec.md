@@ -374,8 +374,9 @@ For membership (the books in a library, bookmarks, tags).
 - **Functions:** `members(store, layout, format)` merges every device's file (removed elements stay in the
   map, `present()` false); `own_members` reads this device's back; `record_member` replaces one element in
   it. `record_member`, `tidy_removals` and `forget_*` read the own file, change it and write it whole, so
-  in one process they run one at a time per store and own file: none writes over an element another just
-  added. `write_own` reads nothing and takes no turn. A broken own file is `Data` and is never written over; an app that would rather start it over handles
+  in one process they run one at a time per store and own file: none of them writes over an element another
+  of them just added. `write_own` reads nothing and takes no turn, so an app that also writes the same own
+  file whole keeps those writes apart itself. A broken own file is `Data` and is never written over; an app that would rather start it over handles
   that itself. The comparison with local elements, and the scan's safety, are the app's reconcile (§7.3).
 
 ### 6.4 Class D — blobs addressed by content

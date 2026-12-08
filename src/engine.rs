@@ -1175,13 +1175,17 @@ mod tests {
         while handler.ran.lock().unwrap().is_empty() {
             std::thread::yield_now();
         }
-        let other_key = Job::new("files", Action::Upload).key("small").store("dropbox");
+        // Not uploads, which the handler holds: a wrong claim runs them instead of hanging.
+        let other_action = Job::new("files", Action::Download).key("big").store("dropbox");
+        let other_key = Job::new("files", Action::Download).key("small").store("dropbox");
         let every_store = Job::new("files", Action::Download).key("small");
         let other_store = Job::new("files", Action::Download).key("small").store("gdrive");
-        engine.queue([other_key.clone(), every_store.clone(), other_store.clone()]).unwrap();
+        engine.queue([other_action.clone(), other_key.clone(), every_store.clone(), other_store.clone()]).unwrap();
         engine.run_now(|_| true);
         let left: Vec<Job> = engine.outbox().into_iter().map(|p| p.job).collect();
-        assert!(left.contains(&other_key) && left.contains(&every_store), "they wait for the next round");
+        for job in [&other_action, &other_key, &every_store] {
+            assert!(left.contains(job), "{job:?} waits for the next round");
+        }
         assert!(!left.contains(&other_store), "another store goes on");
         drop(held);
         busy.join().unwrap();
@@ -1191,14 +1195,17 @@ mod tests {
 
     #[test]
     fn passes_on_one_file_run_one_at_a_time() {
-        /// A local file whose first check of the mark waits until told.
-        struct Slow<'a>(&'a LocalFile, Mutex<Option<std::sync::mpsc::Receiver<()>>>);
+        /// A local file whose first check of the mark says it is inside the
+        /// pass, then waits until told.
+        struct Slow<'a>(&'a LocalFile, Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>);
         impl FileHooks for Slow<'_> {
             fn read_local(&self) -> Result<crate::file::Local, String> {
                 self.0.read_local()
             }
             fn local_changed_since(&self, mark: &str) -> bool {
-                if let Some(go) = self.1.lock().unwrap().take() {
+                let first = self.1.lock().unwrap().take();
+                if let Some((inside, go)) = first {
+                    inside.send(()).unwrap();
                     go.recv().unwrap();
                 }
                 self.0.local_changed_since(mark)
@@ -1218,11 +1225,12 @@ mod tests {
         let engine = Engine::open(dir.path(), Some("pc"), datasets(), Script::new(|_| Ok(()))).unwrap();
         engine.sync_file("notes", &store, "notes.dat", &local).unwrap();
         *local.0.lock().unwrap() = b"b".to_vec();
-        let (go, wait) = std::sync::mpsc::channel();
-        let slow = Slow(&local, Mutex::new(Some(wait)));
+        let ((inside, entered), (go, wait)) = (std::sync::mpsc::channel(), std::sync::mpsc::channel());
+        let slow = Slow(&local, Mutex::new(Some((inside, wait))));
         std::thread::scope(|s| {
             let first = s.spawn(|| engine.sync_file("notes", &store, "notes.dat", &slow));
-            std::thread::sleep(Duration::from_millis(50));
+            entered.recv().unwrap();
+            // Given time to run beside the first: without the turn it would, and both would keep a stale state.
             let second = s.spawn(|| engine.sync_file("notes", &store, "notes.dat", &local));
             std::thread::sleep(Duration::from_millis(50));
             go.send(()).unwrap();
