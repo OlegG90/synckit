@@ -479,11 +479,13 @@ impl Engine {
     }
 
     /// Every dataset compared, every waiting job due, back-off ignored once,
-    /// and stores waiting for the person tried again (spec §5.2).
+    /// stores waiting for the person tried again, and class A files `verify`
+    /// refused checked again on their next pass (spec §5.2).
     pub fn sync_now(&self) {
         self.0.reconcile.lock().unwrap().extend(self.0.datasets.iter().map(|d| d.name.to_string()));
         self.0.stores.lock().unwrap().retain(|_, state| !blocks(state));
         self.keep_blocks();
+        self.forget_refusals();
         self.update_logged(|outbox| outbox.iter_mut().for_each(|p| p.not_before = 0));
         self.wake();
     }
@@ -548,6 +550,23 @@ impl Engine {
         }
         state.files.retain(|_, stores| !stores.is_empty());
         self.save_logged(&state);
+    }
+
+    /// Forgets which remote files of class A the app's `verify` refused, so
+    /// each is checked again: the person may have given what it needed.
+    fn forget_refusals(&self) {
+        let mut state = self.0.state.lock().unwrap();
+        let mut forgot = false;
+        for stores in state.files.values_mut() {
+            for file in stores.values_mut() {
+                forgot |= file.refused.take().is_some();
+            }
+            stores.retain(|_, file| *file != FileState::default());
+        }
+        state.files.retain(|_, stores| !stores.is_empty());
+        if forgot {
+            self.save_logged(&state);
+        }
     }
 
     /// Looks at the outbox now (the app came to the front, the network came back).
@@ -888,8 +907,11 @@ mod tests {
         fn local_changed_since(&self, mark: &str) -> bool {
             *self.0.lock().unwrap() != mark.as_bytes()
         }
-        fn verify(&self, _: &[u8]) -> Result<(), String> {
-            Ok(())
+        fn verify(&self, remote: &[u8]) -> crate::file::Verdict {
+            match remote.starts_with(b"bad") {
+                true => crate::file::Verdict::Refuse("not this app's".into()),
+                false => crate::file::Verdict::Accept,
+            }
         }
         fn merge(&self, _: &[u8], _: &[u8]) -> crate::file::Merge {
             crate::file::Merge::Defer
@@ -927,6 +949,26 @@ mod tests {
         let third = Engine::open(dir.path(), None, datasets(), script).unwrap();
         assert_eq!(third.sync_file("notes", &store, "notes.dat", &local), Ok(Synced::Differs));
         assert_eq!(third.outbox().len(), 1);
+    }
+
+    #[test]
+    fn sync_now_has_a_refused_file_checked_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, local) = (FakeStore::new(), LocalFile(Mutex::new(b"a".to_vec())));
+        let engine = Engine::open(dir.path(), Some("pc"), datasets(), Script::new(|_| Ok(()))).unwrap();
+        engine.sync_file("notes", &store, "notes.dat", &local).unwrap();
+        store.plant("notes.dat", b"bad");
+        assert_eq!(engine.sync_file("notes", &store, "notes.dat", &local).unwrap_err().kind, Kind::Data);
+        let refused = || -> Option<Value> {
+            let saved: Value = serde_json::from_slice(&std::fs::read(dir.path().join(STATE_FILE)).unwrap()).unwrap();
+            saved["files"]["notes"]["fake"].get("refused").cloned()
+        };
+        assert!(refused().is_some());
+        engine.sync_now();
+        assert_eq!(refused(), None, "forgotten, and saved so");
+        assert_eq!(engine.sync_file("notes", &store, "notes.dat", &local).unwrap_err().kind, Kind::Data, "checked again, and refused again");
+        assert!(refused().is_some());
+        assert_eq!(store.bytes("notes.dat").unwrap(), b"bad", "never written over");
     }
 
     #[test]
