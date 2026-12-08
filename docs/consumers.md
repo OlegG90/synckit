@@ -7,7 +7,7 @@ updates its row in the same PR that does it here, or in a follow-up PR right aft
 | App | Repository | Tag | Features | Adoption step (spec §10) |
 |---|---|---|---|---|
 | Book Reader | [OlegG90/book-reader](https://github.com/OlegG90/book-reader) | v0.4.0 | `webdav`, `folder`, `dropbox`, `gdrive`, `onedrive` (behind the app's own `sync` feature) | 2 — done |
-| PswManager | [OlegG90/pswmanager](https://github.com/OlegG90/pswmanager) | v0.4.0 | `folder`, `webdav` (`default-features = false`) | 3 — done; 4 (its clouds) not started |
+| PswManager | [OlegG90/pswmanager](https://github.com/OlegG90/pswmanager) | v0.4.1 | `folder`, `webdav` (`default-features = false`) | 3 — done; 4 (its clouds) not started |
 
 ## Book Reader
 
@@ -28,18 +28,22 @@ updates its row in the same PR that does it here, or in a follow-up PR right aft
 
 - **Through SyncKit (step 3):** a database in a folder or on a WebDAV server syncs as class A
   (`Engine::sync_file`, `link_file`, `forget_file` with `FileHooks`); the KeePass merge, key handling and
-  the backup of the remote copy (`.remote.bak`) are the app's hooks.
+  the backup of the remote copy (`.remote.bak`) are the app's hooks. `verify` answers `Refuse` for a file
+  no key opens (with a fixed reason the app maps back to its own error) or that cannot be opened, and
+  `Defer` while the database is locked; the app keeps the datasets that deferred and runs no pass for
+  them until the unlock.
+- **Checks a refused file again** by calling `Engine::sync_now` when the person gives another key and on
+  the app's *Sync now*.
+- **Relies on the read-back after `replace_local`:** a download the app saves otherwise goes up in the
+  same pass.
 - **How it runs the engine:** one `Engine` per data folder in the process, shared by the window and
   Android's background upload. The app runs each pass itself, so its `Handler` queues no jobs and
   declares no `Dataset`s. One dataset per database, named from the working copy's path and the location.
 - **Migration:** existing links move over by the app answering `Differs` / `Missing` with a `Link` chosen
   from its own old sync state.
-- **API it relies on:** `Engine::sync_file` / `link_file` / `forget_file`, `FileHooks`, `Link`,
-  `Verdict`, `Store::revision`, `Store`, `StoreError` and `Kind` (`Kind::Forbidden`); the stores
+- **API it relies on:** `Engine::sync_file` / `link_file` / `forget_file` / `sync_now`, `FileHooks`,
+  `Link`, `Verdict`, `Store::revision`, `Store`, `StoreError` and `Kind` (`Kind::Forbidden`); the stores
   `WebDav` and `Folder`.
 - **Still its own (step 4):** a database synced with a cloud, and Android's documents.
-- **Requests met in v0.4.1, not yet taken:** [#35](https://github.com/OlegG90/synckit/issues/35),
-  [#36](https://github.com/OlegG90/synckit/issues/36); the app keeps its workarounds until it moves to
-  that tag.
 - **What SyncKit must not assume:** that every change fans out to every store (one store per database),
   or that the app can always read its data (a locked database answers `Defer`).
