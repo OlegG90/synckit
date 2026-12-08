@@ -333,8 +333,8 @@ For data that is one file with a format-defined merge (KDBX).
   secret the person has not given yet), so, like a blocked store, it waits for the person: `sync_now` has
   every refused file checked again, and one `verify` still refuses is refused again. A refusal fails the job
   as `Data`, so the pass that checks it again is the one the app's `changed` or reconcile queues next. Every
-  pass that meets a refusal fails with its reason, the app's words from `Refuse(reason)`, which
-  `synckit.json` keeps. While the store names the refused file by the strong tag it had when a pass read
+  linked file's pass that meets a refusal fails with its reason, the app's words from `Refuse(reason)`, which
+  `synckit.json` keeps (so a reason never carries a secret or the file's content). While the store names the refused file by the strong tag it had when a pass read
   it, a pass fails after a stat and reads nothing, whatever the local file did (a refused file is never
   written over); like the tag of the last sync, that tag lives in memory only, so the first pass after a
   start or `sync_now` reads the file.

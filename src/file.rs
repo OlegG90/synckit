@@ -55,8 +55,24 @@ impl FileState {
         FileState { hash: Some(hash), mark: Some(mark), refused: None, revision: trusted(revision) }
     }
 
+    /// Takes the refusal `kept` holds now in place of the one a pass that
+    /// started from `before` left, unless the pass refused another file or
+    /// lifted it: a refusal forgotten meanwhile (`sync_now`) stays forgotten.
+    /// The tag the pass read the refused file under goes with it.
+    pub(crate) fn keep_refusal(&mut self, before: &FileState, kept: &FileState) {
+        let hash = |state: &FileState| state.refused.as_ref().map(|r| r.hash.clone());
+        if hash(self) != hash(before) {
+            return;
+        }
+        let tag = self.refused.take().map(|r| r.revision);
+        self.refused = kept.refused.clone().filter(|r| Some(&r.hash) == hash(before).as_ref());
+        if let (Some(refusal), Some(tag)) = (self.refused.as_mut(), tag) {
+            refusal.revision = tag;
+        }
+    }
+
     /// Whether `synckit.json` holds the same for both: revisions live in
-    /// memory only.
+    /// memory only. The fields it holds are the ones serde saves.
     pub(crate) fn saved_alike(&self, other: &FileState) -> bool {
         let saved = |f: &FileState| (f.hash.clone(), f.mark.clone(), f.refused.as_ref().map(|r| (r.hash.clone(), r.reason.clone())));
         saved(self) == saved(other)
@@ -140,7 +156,8 @@ pub trait FileHooks {
     /// Whether the local file changed since the version `mark` names.
     fn local_changed_since(&self, mark: &str) -> bool;
     /// Checks a remote file before it may replace the local one or be merged
-    /// into it.
+    /// into it. A refusal's reason is kept in `synckit.json`, so it never
+    /// carries a secret or the file's content.
     fn verify(&self, remote: &[u8]) -> Verdict;
     /// Merges the local and the remote file.
     fn merge(&self, local: &[u8], remote: &[u8]) -> Merge;
@@ -257,12 +274,13 @@ fn conditional(store: &dyn Store) -> Result<(), StoreError> {
 /// store names it by the strong tag of the last sync, and the local file did
 /// not change either. A local change is uploaded only after a read: a strong
 /// tag made of a time to the second and the size can miss another device's
-/// write. A refused file the store names by the tag it had when it was read
-/// fails with the refusal, whatever the local file did: it is never written
-/// over, so a local change waits for it.
+/// write. A linked file refused under the tag the store still names fails
+/// with the refusal, whatever the local file did: it is never written over,
+/// so a local change waits for it.
 pub(crate) fn unchanged(store: &dyn Store, path: &str, state: &FileState, hooks: &dyn FileHooks) -> Result<bool, StoreError> {
     if let Some(refusal) = &state.refused {
-        if refusal.revision.is_some() && store.revision(path)? == refusal.revision {
+        // A file not linked yet is the person's question (`Differs`), refused or not.
+        if state.hash.is_some() && refusal.revision.is_some() && store.revision(path)? == refusal.revision {
             return Err(refusal.error());
         }
         return Ok(false);
@@ -335,15 +353,16 @@ fn put(store: &dyn Store, path: &str, state: &mut FileState, local: Local, when:
 /// cannot check it now, and `Data` when it refuses it, now or before.
 fn check(state: &mut FileState, hooks: &dyn FileHooks, remote: &Remote) -> Result<bool, StoreError> {
     // The tag comes from the read of these bytes, so it names exactly what was refused.
+    let tag = trusted(remote.revision.clone());
     if let Some(refusal) = state.refused.as_mut().filter(|r| r.hash == remote.hash) {
-        refusal.revision = trusted(remote.revision.clone());
+        refusal.revision = tag;
         return Err(refusal.error());
     }
     match hooks.verify(&remote.bytes) {
         Verdict::Accept => Ok(true),
         Verdict::Defer => Ok(false),
         Verdict::Refuse(why) => {
-            let refusal = Refusal { hash: remote.hash.clone(), reason: Some(why), revision: trusted(remote.revision.clone()) };
+            let refusal = Refusal { hash: remote.hash.clone(), reason: Some(why), revision: tag };
             let failed = refusal.error();
             state.refused = Some(refusal);
             Err(failed)
@@ -720,6 +739,25 @@ b");
         // As after a weak tag, a start or `sync_now`.
         state.refused.as_mut().unwrap().revision = None;
         assert_eq!(unchanged(&store, PATH, &state, &app), Ok(false));
+    }
+
+    #[test]
+    fn a_refusal_forgotten_during_a_pass_stays_forgotten_and_a_kept_one_takes_the_passs_tag() {
+        let refusal = |revision: Option<&str>| Refusal { hash: "cd".into(), reason: Some("Not ours.".into()), revision: revision.map(|r| Revision::Strong(r.into())) };
+        let refused = |revision| FileState { hash: Some("ab".into()), refused: Some(refusal(revision)), ..FileState::default() };
+        let before = refused(Some("1"));
+        let mut failed = before.clone();
+        failed.keep_refusal(&before, &FileState { hash: Some("ab".into()), ..FileState::default() });
+        assert_eq!(failed.refused, None, "sync_now forgot it while the pass failed after a stat");
+        let mut read = refused(Some("2"));
+        read.keep_refusal(&before, &before);
+        assert_eq!(read.refused, Some(refusal(Some("2"))), "the tag of the pass's read");
+        let mut weak = refused(None);
+        weak.keep_refusal(&before, &before);
+        assert_eq!(weak.refused, Some(refusal(None)), "a read under a weak tag drops the strong one");
+        let mut lifted = FileState { hash: Some("ef".into()), ..FileState::default() };
+        lifted.keep_refusal(&before, &before);
+        assert_eq!(lifted.refused, None, "a pass that took a new file lifted it");
     }
 
     #[test]

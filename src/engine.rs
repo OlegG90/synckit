@@ -601,15 +601,7 @@ impl Engine {
                     file.revision = kept.revision.clone();
                 }
             }
-            let hash = |state: &FileState| state.refused.as_ref().map(|r| r.hash.clone());
-            if hash(&file) == hash(before) {
-                // Likewise a refused file's tag, while that refusal is kept.
-                let tag = file.refused.take().and_then(|r| r.revision);
-                file.refused = kept.refused.clone();
-                if let Some(refusal) = file.refused.as_mut().filter(|r| tag.is_some() && Some(&r.hash) == hash(before).as_ref()) {
-                    refusal.revision = tag;
-                }
-            }
+            file.keep_refusal(before, &kept);
         }
         if kept == file {
             return;
