@@ -15,7 +15,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::{self, Write};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -366,9 +366,6 @@ struct Inner {
     woken: Mutex<bool>,
     bell: Condvar,
     stopping: AtomicBool,
-    /// How many times `sync_now` forgot class A's refusals: a pass running
-    /// meanwhile must not put back the refusal it started with.
-    refusals_forgotten: AtomicU64,
 }
 
 /// The running engine; clones share it.
@@ -415,7 +412,6 @@ impl Engine {
             woken: Mutex::new(false),
             bell: Condvar::new(),
             stopping: AtomicBool::new(false),
-            refusals_forgotten: AtomicU64::new(0),
         })))
     }
 
@@ -533,32 +529,37 @@ impl Engine {
     /// Forgets what SyncKit remembers of a class A dataset's file in a store
     /// (a store disconnected, a file unlinked): the next pass links it anew.
     pub fn forget_file(&self, dataset: &str, store: &str) {
-        self.keep_file(dataset, store, FileState::default());
+        self.keep_file(dataset, store, FileState::default(), None);
     }
 
     /// Runs `pass` on what class A remembers of a dataset's file and a store,
-    /// and keeps the state it leaves.
+    /// and keeps what it changed.
     fn with_file<T>(&self, dataset: &str, store: &str, pass: impl FnOnce(&mut FileState) -> T) -> T {
-        let forgotten = self.0.refusals_forgotten.load(Ordering::SeqCst);
-        let mut file = self.0.state.lock().unwrap().files.get(dataset).and_then(|stores| stores.get(store)).cloned().unwrap_or_default();
-        let refused = file.refused.clone();
+        let before = self.0.state.lock().unwrap().files.get(dataset).and_then(|stores| stores.get(store)).cloned().unwrap_or_default();
+        let mut file = before.clone();
         let done = pass(&mut file);
-        // `sync_now` forgot the refusal while the pass ran: it is not put back.
-        if refused.is_some() && file.refused == refused && self.0.refusals_forgotten.load(Ordering::SeqCst) != forgotten {
-            file.refused = None;
-        }
-        self.keep_file(dataset, store, file);
+        self.keep_file(dataset, store, file, Some(&before));
         done
     }
 
     /// Keeps what class A remembers of a dataset's file and a store, saving
-    /// `synckit.json` when it changed; an empty state forgets it. A failed
+    /// `synckit.json` when it changed; an empty state forgets it. With the
+    /// state a pass started from, only what the pass changed is kept, so a
+    /// change made meanwhile (`sync_now` forgetting a refusal) stays. A failed
     /// save is logged: the next start then decides as if the last sync had
     /// not happened, which a merge puts right.
-    fn keep_file(&self, dataset: &str, store: &str, file: FileState) {
+    fn keep_file(&self, dataset: &str, store: &str, mut file: FileState, before: Option<&FileState>) {
         let mut state = self.0.state.lock().unwrap();
-        let kept = state.files.get(dataset).and_then(|stores| stores.get(store));
-        if kept.cloned().unwrap_or_default() == file {
+        let kept = state.files.get(dataset).and_then(|stores| stores.get(store)).cloned().unwrap_or_default();
+        if let Some(before) = before {
+            if (&file.hash, &file.mark) == (&before.hash, &before.mark) {
+                (file.hash, file.mark) = (kept.hash.clone(), kept.mark.clone());
+            }
+            if file.refused == before.refused {
+                file.refused = kept.refused.clone();
+            }
+        }
+        if kept == file {
             return;
         }
         state.files.entry(dataset.to_string()).or_default().insert(store.to_string(), file);
@@ -569,7 +570,6 @@ impl Engine {
     /// Forgets which remote files of class A the app's `verify` refused, so
     /// each is checked again: the person may have given what it needed.
     fn forget_refusals(&self) {
-        self.0.refusals_forgotten.fetch_add(1, Ordering::SeqCst);
         let mut state = self.0.state.lock().unwrap();
         let mut forgot = false;
         for file in state.files.values_mut().flat_map(|stores| stores.values_mut()) {

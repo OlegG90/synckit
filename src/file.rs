@@ -148,7 +148,8 @@ struct Remote {
 /// A file not linked yet is uploaded when the store has none, linked as it is
 /// when both sides are equal, and otherwise left for the person (`Differs`).
 /// A remote file `verify` refuses fails as `Data`, now and on every pass until
-/// it changes or the person asks for it to be checked again. A store without conditional writes is `Unsupported`.
+/// it changes or the person asks for it to be checked again. A store without
+/// conditional writes is `Unsupported`.
 pub(crate) fn sync_file(store: &dyn Store, path: &str, state: &mut FileState, hooks: &dyn FileHooks) -> Result<Synced, StoreError> {
     conditional(store)?;
     for _ in 0..MAX_TURNS {
@@ -174,25 +175,21 @@ pub(crate) fn link_file(store: &dyn Store, path: &str, state: &mut FileState, ho
         }
         return upload(store, path, state, hooks, Precondition::IfAbsent);
     };
+    // Keeping the local file writes over the remote one unchecked, as the person chose.
+    if how != Link::KeepLocal && !check(state, hooks, &remote)? {
+        return Ok(Synced::Deferred);
+    }
     match how {
         Link::KeepLocal => upload(store, path, state, hooks, Precondition::IfMatch(remote.revision)),
         Link::UseRemote => {
-            if !check(state, hooks, &remote)? {
-                return Ok(Synced::Deferred);
-            }
             let local = hooks.read_local().map_err(StoreError::other)?;
             download(state, hooks, remote, &local.mark)
         }
-        Link::Merge => {
-            if !check(state, hooks, &remote)? {
-                return Ok(Synced::Deferred);
-            }
-            match merge(store, path, state, hooks, remote) {
-                // Linked by now: the next turns are a pass's.
-                Err(e) if e.kind == Kind::Changed => sync_file(store, path, state, hooks),
-                merged => merged,
-            }
-        }
+        Link::Merge => match merge(store, path, state, hooks, remote) {
+            // Linked by now: the next turns are a pass's.
+            Err(e) if e.kind == Kind::Changed => sync_file(store, path, state, hooks),
+            merged => merged,
+        },
     }
 }
 
