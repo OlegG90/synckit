@@ -79,7 +79,7 @@ trait Store: Send + Sync {
     fn delete(&self, path: &str, when: Precondition) -> Result<(), StoreError>;
     fn quota(&self) -> Result<Option<Quota>, StoreError>;                       // used, total
     fn revision(&self, path: &str) -> Result<Option<Revision>, StoreError> {   // without reading the file
-        /* the revision the folder's listing gives */
+        Ok(None)                                                                // the store cannot say
     }
 }
 
@@ -101,9 +101,8 @@ struct Caps {
 | `Hash(sha256)` | the content itself (a folder has no tags) | by comparing content |
 
 `revision(path)` names a file's version without reading it; `None` when the store cannot say, or there is no
-such file. Its default finds the file in its folder's listing (a listing that fails answers `None`); WebDAV
-overrides it with a stat (`PROPFIND`, depth 0), and a folder and the clouds answer `None` (their listings
-name no revisions).
+such file. By default the store cannot say; WebDAV answers with a stat (`PROPFIND`, depth 0). A folder and the
+clouds keep the default: their listings name no revisions.
 
 **Conditional writes.** `Atomic`: the store refuses a write whose condition fails (WebDAV `If-Match`,
 Dropbox `update` with `rev`, OneDrive `If-Match`). `CheckThenWrite`: SyncKit reads the revision right before
