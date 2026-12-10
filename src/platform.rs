@@ -22,7 +22,9 @@ pub trait Platform: Send + Sync {
     fn credential_set(&self, key: &str, value: &Secret) -> Result<(), String>;
     /// Forgets the secret under `key`.
     fn credential_delete(&self, key: &str);
-    /// The network's state now.
+    /// The network's state now. SyncKit does not read it itself: the engine
+    /// asks the app's `Handler::files_allowed`, which weighs it with the
+    /// person's own choice about mobile data.
     fn network(&self) -> Network;
     /// Opens an address in the system browser.
     fn open_browser(&self, url: &str) -> Result<(), String>;

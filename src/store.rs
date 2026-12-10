@@ -66,7 +66,8 @@ pub enum Conditional {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Caps {
     pub conditional: Conditional,
-    /// Whether the store says how much space is used and left.
+    /// Whether the store says how much space is used and left. For the app's
+    /// screens, like `needs_network`: SyncKit reads only `conditional`.
     pub quota: bool,
     /// Whether the store needs the network (a local folder does not).
     pub needs_network: bool,

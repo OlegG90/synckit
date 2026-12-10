@@ -89,10 +89,10 @@ impl Folder {
 }
 
 /// Writes a file whole under `root`: the bytes go to a new file in the
-/// temporary folder, which a rename then puts in place, and the temporary
-/// folder is removed once it is empty. The file's folders under the root are
-/// made as needed; the root never is. `absent`: only when there is no such
-/// file yet.
+/// temporary folder, which a rename then puts in place (`place_new` when
+/// `absent`: only while there is no such file yet), and the temporary folder
+/// is removed once it is empty. The file's folders under the root are made
+/// as needed; the root never is.
 fn write(root: &Path, path: &str, data: &[u8], absent: bool) -> Result<(), StoreError> {
     let failed = |what: &'static str| move |e: io::Error| io_error(e, path, what);
     let relative = Path::new(path);
@@ -105,8 +105,9 @@ fn write(root: &Path, path: &str, data: &[u8], absent: bool) -> Result<(), Store
         make_dir(&dir).map_err(failed("make a folder for"))?;
     }
     let target = root.join(relative);
+    let there_already = || StoreError::new(Kind::Changed, format!("{path} is in the folder already"));
     if absent && target.exists() {
-        return Err(StoreError::new(Kind::Changed, format!("{path} is in the folder already")));
+        return Err(there_already());
     }
     let temp_dir = root.join(TEMP_DIR);
     make_dir(&temp_dir).map_err(failed("write"))?;
@@ -120,12 +121,37 @@ fn write(root: &Path, path: &str, data: &[u8], absent: bool) -> Result<(), Store
     })?;
     let written = file.write_all(data).and_then(|()| file.sync_all());
     drop(file);
-    let moved = written.and_then(|()| std::fs::rename(&temp, &target));
-    if moved.is_err() {
+    let moved = written.and_then(|()| match absent {
+        true => place_new(&temp, &target),
+        false => std::fs::rename(&temp, &target),
+    });
+    // A rename took it; a link or a failure left it.
+    if absent || moved.is_err() {
         let _ = std::fs::remove_file(&temp);
     }
     let _ = std::fs::remove_dir(&temp_dir);
-    moved.map_err(failed("write"))
+    moved.map_err(|e| match e.kind() {
+        io::ErrorKind::AlreadyExists => there_already(),
+        _ => io_error(e, path, "write"),
+    })
+}
+
+/// Links the written `temp` in at `target` only while nothing is there
+/// (`AlreadyExists` otherwise): a hard link refuses a name already taken in
+/// one step, where a rename would replace it. The caller removes `temp`.
+/// A filesystem without hard links gets a check right before the rename,
+/// which a file another device makes in between still loses to; any other
+/// failure is the write's.
+fn place_new(temp: &Path, target: &Path) -> io::Result<()> {
+    match std::fs::hard_link(temp, target) {
+        // Windows' invalid function and not supported, Unix's EPERM and
+        // EOPNOTSUPP: what a filesystem without hard links answers.
+        Err(e) if e.kind() == io::ErrorKind::Unsupported || matches!(e.raw_os_error(), Some(1 | 50 | 95)) => match target.exists() {
+            true => Err(io::ErrorKind::AlreadyExists.into()),
+            false => std::fs::rename(temp, target),
+        },
+        linked => linked,
+    }
 }
 
 /// Makes a folder whose parent is there; one that is there already is fine.
@@ -257,6 +283,19 @@ mod tests {
         assert_eq!(store.delete("db.kdbx", Precondition::IfMatch(first)).unwrap_err().kind, Kind::Changed);
         store.delete("db.kdbx", Precondition::IfMatch(second)).unwrap();
         assert_eq!(store.put("x", b"x", Precondition::IfMatch(Revision::Strong("\"t\"".into()))).unwrap_err().kind, Kind::Unsupported);
+    }
+
+    #[test]
+    fn a_new_file_never_replaces_one_made_meanwhile() {
+        let dir = tempfile::tempdir().unwrap();
+        let (temp, target) = (dir.path().join("temp"), dir.path().join("db.kdbx"));
+        std::fs::write(&temp, b"mine").unwrap();
+        std::fs::write(&target, b"theirs").unwrap();
+        assert_eq!(place_new(&temp, &target).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&target).unwrap(), b"theirs");
+        std::fs::remove_file(&target).unwrap();
+        place_new(&temp, &target).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"mine");
     }
 
     #[test]

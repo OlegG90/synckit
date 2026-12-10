@@ -669,7 +669,10 @@ impl Engine {
         self.outbox().into_iter().filter(|p| pick(&p.job)).collect()
     }
 
-    /// Stops the worker after the round it is in.
+    /// Stops the worker after the round it is in, without waiting for it:
+    /// `drain` first when the queued work should go. The worker holds the
+    /// engine and its handler, so an engine dropped without `stop` works on
+    /// until the process ends.
     pub fn stop(&self) {
         self.0.stopping.store(true, Ordering::SeqCst);
         self.wake();
