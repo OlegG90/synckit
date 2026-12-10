@@ -125,8 +125,10 @@ fn write(root: &Path, path: &str, data: &[u8], absent: bool) -> Result<(), Store
         true => place_new(&temp, &target),
         false => std::fs::rename(&temp, &target),
     });
-    // Gone after a rename; left after a link or a failure.
-    let _ = std::fs::remove_file(&temp);
+    // A rename took it; a link or a failure left it.
+    if absent || moved.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
     let _ = std::fs::remove_dir(&temp_dir);
     moved.map_err(|e| match e.kind() {
         io::ErrorKind::AlreadyExists => there_already(),

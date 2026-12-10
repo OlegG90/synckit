@@ -81,9 +81,9 @@ pub fn send_file(method: &str, url: &str, headers: &[(&str, &str)], body: &[u8])
 /// download address) may follow anywhere.
 fn exchange(method: &str, url: &str, headers: &[(&str, &str)], body: &[u8], limit: u64) -> Result<Reply, StoreError> {
     let carries_login = headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("authorization"));
-    let (mut method, mut url, mut body) = (method.to_string(), url.to_string(), body);
+    let (mut method, mut url, mut body) = (method, url.to_string(), body);
     for _ in 0..=MAX_HOPS {
-        let mut request = ureq::http::Request::builder().method(method.as_str()).uri(url.as_str());
+        let mut request = ureq::http::Request::builder().method(method).uri(url.as_str());
         for (name, value) in headers {
             request = request.header(*name, *value);
         }
@@ -103,7 +103,7 @@ fn exchange(method: &str, url: &str, headers: &[(&str, &str)], body: &[u8], limi
                 }
                 // 307 and 308 repeat the request; the others fetch the answer.
                 if !matches!(status, 307 | 308) {
-                    method = "GET".into();
+                    method = "GET";
                     body = &[];
                 }
                 url = next.to_string();
