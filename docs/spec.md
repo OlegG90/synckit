@@ -541,8 +541,8 @@ and keeps it, and SyncKit's engine names stores by id only.
 - **Turned off at runtime** (the app's module switch): `stop()`, then no worker. `stop` does not wait for
   the round in progress; `drain` first when the queued work should go. The app's data is
   untouched; `synckit.json` stays; turning it on again continues from there.
-- **A store disconnected:** its login is deleted, and a renewal in flight through the same store does not
-  bring it back; its files in the store stay; its jobs are dropped.
+- **A store disconnected:** its login is deleted, and a renewal in flight through any store on that key in
+  the app's process does not bring it back; its files in the store stay; its jobs are dropped.
 - **Files left in a store stay readable without SyncKit:** a KDBX opens in Keepass2Android, a blob keeps its
   name, JSON records are plain JSON.
 
