@@ -87,7 +87,7 @@ enum Precondition { None, IfMatch(Revision), IfAbsent }
 
 struct Caps {
     conditional: Conditional,   // Atomic | CheckThenWrite | ContentOnly | None
-    quota: bool,
+    quota: bool,                // for the app's screens, like needs_network
     needs_network: bool,
 }
 ```
@@ -482,6 +482,7 @@ trait Platform: Send + Sync {
 }
 ```
 
+- `network()` is for the app's own `files_allowed` (§5.4) and its screens; SyncKit does not read it.
 - Credential keys are the app's: each store is given its key (`CloudSetup.credential_key`), and SyncKit
   enforces nothing. A new app namespaces them, `<app>:synckit:<store>:<account>`, so two apps under one
   Windows user never meet; apps that already keep tokens under their own names keep those (§10).

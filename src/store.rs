@@ -66,10 +66,9 @@ pub enum Conditional {
 pub struct Caps {
     pub conditional: Conditional,
     /// Whether the store says how much space is used and left. For the app's
-    /// screens: the engine reads only `conditional`.
+    /// screens, like `needs_network`: SyncKit reads only `conditional`.
     pub quota: bool,
-    /// Whether the store needs the network (a local folder does not). For
-    /// the app's screens too.
+    /// Whether the store needs the network (a local folder does not).
     pub needs_network: bool,
 }
 
