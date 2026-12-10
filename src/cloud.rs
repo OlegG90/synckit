@@ -8,7 +8,7 @@ use crate::oauth::{self, PendingLogin, Provider, Redirect, TokenCache};
 use crate::platform::Platform;
 use crate::secret::Secret;
 use crate::store::{Precondition, Revision, Store};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 /// What the app gives for a cloud (spec §7.1): its OAuth client and where the
 /// login is kept. Client ids and secrets are the app's; SyncKit holds none.
@@ -36,9 +36,9 @@ pub struct Login {
     platform: Arc<dyn Platform>,
     credential_key: String,
     tokens: TokenCache,
-    /// Counts the sign-ins and disconnects, so a renewal that began before
-    /// one keeps nothing; held while the kept login changes.
-    generation: Mutex<u64>,
+    /// Held while the kept login changes (a sign-in, a disconnect, a
+    /// renewal's result), so a renewal compares and keeps in one step.
+    changing: Mutex<()>,
 }
 
 /// How often a renewal starts over when the login changed under it.
@@ -47,7 +47,7 @@ const RENEWAL_TRIES: usize = 3;
 impl Login {
     /// The login for a provider, in the app's setup.
     pub(crate) fn new(provider: Provider, platform: Arc<dyn Platform>, setup: CloudSetup) -> Self {
-        Login { provider, platform, credential_key: setup.credential_key, tokens: TokenCache::new(), generation: Mutex::new(0) }
+        Login { provider, platform, credential_key: setup.credential_key, tokens: TokenCache::new(), changing: Mutex::new(()) }
     }
 
     /// Whether a refresh token is kept (a sign-in happened).
@@ -81,13 +81,17 @@ impl Login {
     /// Forgets the login, a sign-in still waiting for the browser, and the
     /// access token. The cloud's files stay where they are.
     pub fn disconnect(&self) {
-        let mut generation = self.generation.lock().unwrap();
+        let _changing = self.changing();
         self.platform.credential_delete(&self.credential_key);
         if let Redirect::Scheme { pending_key, .. } = &self.provider.redirect {
             self.platform.credential_delete(pending_key);
         }
         self.tokens.clear();
-        *generation += 1;
+    }
+
+    /// The hold on the kept login while it changes.
+    fn changing(&self) -> MutexGuard<'_, ()> {
+        self.changing.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The kept refresh token.
@@ -99,10 +103,9 @@ impl Login {
     /// an earlier account (in this order, so a sync running meanwhile can't
     /// keep the old account's token after the drop).
     fn keep(&self, refresh: &Secret) -> Result<(), StoreError> {
-        let mut generation = self.generation.lock().unwrap();
+        let _changing = self.changing();
         self.platform.credential_set(&self.credential_key, refresh).map_err(StoreError::other)?;
         self.tokens.clear();
-        *generation += 1;
         Ok(())
     }
 
@@ -110,25 +113,28 @@ impl Login {
     /// `NotConnected` when no sign-in happened. A provider that hands out a new
     /// refresh token with every refresh (Microsoft) has the newest one kept;
     /// a failed save leaves the kept one, which stays valid. A renewal keeps
-    /// its tokens only while the login it renewed is still the one kept: after
-    /// a disconnect or a new sign-in meanwhile (here, by another instance or by
-    /// the app), it starts over from what is kept now.
+    /// its tokens, or reports its failure, only while the login it renewed is
+    /// still the one kept: after a disconnect or a new sign-in meanwhile it
+    /// starts over from what is kept now. That holds for this login; the app
+    /// or another login on the same key changing it in the same moment can
+    /// still lose to the renewal.
     pub(crate) fn access(&self) -> Result<Secret, StoreError> {
         for _ in 0..RENEWAL_TRIES {
             if let Some(token) = self.tokens.fresh() {
                 return Ok(token);
             }
-            let began = *self.generation.lock().unwrap();
             let refresh = self.kept().ok_or_else(|| StoreError::new(Kind::NotConnected, format!("{} is not connected.", self.provider.label)))?;
-            let (access, lives, rotated) = self.provider.refresh(refresh.expose())?;
-            let generation = self.generation.lock().unwrap();
-            if *generation == began && self.kept().as_ref() == Some(&refresh) {
-                if let Some(fresh) = rotated {
-                    let _ = self.platform.credential_set(&self.credential_key, &fresh);
-                }
-                self.tokens.keep(&access, lives);
-                return Ok(access);
+            let renewed = self.provider.refresh(refresh.expose());
+            let _changing = self.changing();
+            if self.kept().as_ref() != Some(&refresh) {
+                continue;
             }
+            let (access, lives, rotated) = renewed?;
+            if let Some(fresh) = rotated {
+                let _ = self.platform.credential_set(&self.credential_key, &fresh);
+            }
+            self.tokens.keep(&access, lives);
+            return Ok(access);
         }
         Err(StoreError::new(Kind::Busy, format!("The {} login kept changing while it was renewed.", self.provider.label)))
     }
@@ -292,6 +298,13 @@ pub(crate) mod tests {
         }
     }
 
+    /// A provider for tests whose token endpoint is the local `server`.
+    fn provider_at(server: &str) -> Provider {
+        let mut cloud = provider(setup("key"));
+        cloud.token_url = Box::leak(format!("{server}/token").into_boxed_str());
+        cloud
+    }
+
     /// A provider for tests, with the setup's client.
     fn provider(setup: CloudSetup) -> Provider {
         Provider {
@@ -356,9 +369,7 @@ pub(crate) mod tests {
             };
             crate::http::tests::respond(status, "", body)
         });
-        let mut cloud = provider(setup("key"));
-        cloud.token_url = Box::leak(format!("{server}/token").into_boxed_str());
-        let login = Login::new(cloud, Arc::new(MemPlatform::default()), setup("key"));
+        let login = Login::new(provider_at(&server), Arc::new(MemPlatform::default()), setup("key"));
         login.keep(&Secret::new("refresh")).unwrap();
         let call = |path: &str| login.authorized(|bearer| http::send("GET", &format!("{server}{path}"), &[("Authorization", bearer)], &[]));
         login.assume("stale");
@@ -383,9 +394,7 @@ pub(crate) mod tests {
             let tokens = serde_json::json!({ "access_token": format!("access-{refresh}"), "expires_in": 3600, "refresh_token": format!("{refresh}+") });
             crate::http::tests::respond(200, "", &tokens.to_string())
         });
-        let mut cloud = provider(setup("key"));
-        cloud.token_url = Box::leak(format!("{server}/token").into_boxed_str());
-        let login = Arc::new(Login::new(cloud, platform.clone(), setup("key")));
+        let login = Arc::new(Login::new(provider_at(&server), platform.clone(), setup("key")));
         login.keep(&Secret::new("r1")).unwrap();
         let _ = made.set(login.clone());
         (login, platform)
@@ -411,6 +420,13 @@ pub(crate) mod tests {
         let (login, platform) = renewing(|_, platform| platform.credential_delete("cloud"));
         assert_eq!(login.access().unwrap_err().kind, Kind::NotConnected);
         assert!(platform.0.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_login_another_instance_renews_meanwhile_is_taken_up() {
+        let (login, platform) = renewing(|_, platform| platform.credential_set("cloud", &Secret::new("r9")).unwrap());
+        assert_eq!(login.access().unwrap().expose(), "access-r9");
+        assert_eq!(platform.credential_get("cloud").unwrap().expose(), "r9+");
     }
 
     #[test]

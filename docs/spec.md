@@ -158,7 +158,7 @@ One error type for every store; each kind has one handling in the engine (§5.3)
 | `SignIn` | the login was turned down (a revoked token, or one turned down again after a renewal; a wrong password) | stop for that store; status asks to sign in again |
 | `Forbidden` | the login was accepted, but may not do this here (a read-only share, a folder the account may not write to; HTTP 403) | retry with back-off; status shows the failure; the store is not stopped and the login is kept |
 | `Changed` | a condition failed: someone else wrote first | start the job again from its decision |
-| `Busy` | the file is in use (a folder replace refused) | retry soon: 25 ms steps for up to 1 s, then back-off |
+| `Busy` | the file is in use (a folder replace refused), or a cloud's login kept changing through a few renewals | retry soon: 25 ms steps for up to 1 s, then back-off |
 | `RateLimited { after }` | the store asks to slow down | wait at least `after`, at least 5 min |
 | `Full` | no space | wait 30 min, not counted as a failure |
 | `NotFound` | no such file | per job (a missing remote file is not an error for a first upload) |
@@ -541,7 +541,8 @@ and keeps it, and SyncKit's engine names stores by id only.
 - **Turned off at runtime** (the app's module switch): `stop()`, then no worker. `stop` does not wait for
   the round in progress; `drain` first when the queued work should go. The app's data is
   untouched; `synckit.json` stays; turning it on again continues from there.
-- **A store disconnected:** its login is deleted (a renewal in flight does not bring it back); its files in the store stay; its jobs are dropped.
+- **A store disconnected:** its login is deleted, and a renewal in flight through the same store does not
+  bring it back; its files in the store stay; its jobs are dropped.
 - **Files left in a store stay readable without SyncKit:** a KDBX opens in Keepass2Android, a blob keeps its
   name, JSON records are plain JSON.
 
