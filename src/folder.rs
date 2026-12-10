@@ -120,12 +120,35 @@ fn write(root: &Path, path: &str, data: &[u8], absent: bool) -> Result<(), Store
     })?;
     let written = file.write_all(data).and_then(|()| file.sync_all());
     drop(file);
-    let moved = written.and_then(|()| std::fs::rename(&temp, &target));
+    let moved = written.and_then(|()| match absent {
+        true => place_new(&temp, &target),
+        false => std::fs::rename(&temp, &target),
+    });
     if moved.is_err() {
         let _ = std::fs::remove_file(&temp);
     }
     let _ = std::fs::remove_dir(&temp_dir);
-    moved.map_err(failed("write"))
+    moved.map_err(|e| match e.kind() {
+        io::ErrorKind::AlreadyExists => StoreError::new(Kind::Changed, format!("{path} is in the folder already")),
+        _ => io_error(e, path, "write"),
+    })
+}
+
+/// Puts the written `temp` at `target` only while nothing is there
+/// (`AlreadyExists` otherwise): a hard link refuses a name already taken in
+/// one step, where a rename would replace it. A filesystem without hard links
+/// gets a check right before the rename, which a file another device makes
+/// in between still loses to.
+fn place_new(temp: &Path, target: &Path) -> io::Result<()> {
+    match std::fs::hard_link(temp, target) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(temp);
+            Ok(())
+        }
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(e),
+        Err(_) if target.exists() => Err(io::ErrorKind::AlreadyExists.into()),
+        Err(_) => std::fs::rename(temp, target),
+    }
 }
 
 /// Makes a folder whose parent is there; one that is there already is fine.
@@ -257,6 +280,20 @@ mod tests {
         assert_eq!(store.delete("db.kdbx", Precondition::IfMatch(first)).unwrap_err().kind, Kind::Changed);
         store.delete("db.kdbx", Precondition::IfMatch(second)).unwrap();
         assert_eq!(store.put("x", b"x", Precondition::IfMatch(Revision::Strong("\"t\"".into()))).unwrap_err().kind, Kind::Unsupported);
+    }
+
+    #[test]
+    fn a_new_file_never_replaces_one_made_meanwhile() {
+        let dir = tempfile::tempdir().unwrap();
+        let (temp, target) = (dir.path().join("temp"), dir.path().join("db.kdbx"));
+        std::fs::write(&temp, b"mine").unwrap();
+        std::fs::write(&target, b"theirs").unwrap();
+        assert_eq!(place_new(&temp, &target).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&target).unwrap(), b"theirs");
+        std::fs::remove_file(&target).unwrap();
+        place_new(&temp, &target).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"mine");
+        assert!(!temp.exists(), "the temporary file goes once the file is in place");
     }
 
     #[test]

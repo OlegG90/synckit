@@ -81,13 +81,13 @@ pub fn send_file(method: &str, url: &str, headers: &[(&str, &str)], body: &[u8])
 /// download address) may follow anywhere.
 fn exchange(method: &str, url: &str, headers: &[(&str, &str)], body: &[u8], limit: u64) -> Result<Reply, StoreError> {
     let carries_login = headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("authorization"));
-    let (mut method, mut url, mut body) = (method.to_string(), url.to_string(), body.to_vec());
+    let (mut method, mut url, mut body) = (method.to_string(), url.to_string(), body);
     for _ in 0..=MAX_HOPS {
         let mut request = ureq::http::Request::builder().method(method.as_str()).uri(url.as_str());
         for (name, value) in headers {
             request = request.header(*name, *value);
         }
-        let request = request.body(body.clone()).map_err(|e| StoreError::unsupported(format!("{method} {}: {e}", host_of(&url))))?;
+        let request = request.body(body).map_err(|e| StoreError::unsupported(format!("{method} {}: {e}", host_of(&url))))?;
         let failed = |e: ureq::Error| failure(&e, &url);
         let mut response = if carries_login {
             agent().run(agent().configure_request(request).max_redirects(0).max_redirects_will_error(false).build()).map_err(failed)?
@@ -104,7 +104,7 @@ fn exchange(method: &str, url: &str, headers: &[(&str, &str)], body: &[u8], limi
                 // 307 and 308 repeat the request; the others fetch the answer.
                 if !matches!(status, 307 | 308) {
                     method = "GET".into();
-                    body.clear();
+                    body = &[];
                 }
                 url = next.to_string();
                 continue;

@@ -299,7 +299,9 @@ impl Store for WebDav {
 /// The number inside the first `<…:name>` element of a PROPFIND answer, whatever
 /// its namespace prefix.
 fn number_in(xml: &str, name: &str) -> Option<u64> {
-    let start = xml.find(&format!("{name}>"))? + name.len() + 1;
+    let tag = format!("{name}>");
+    // The name whole, after `<` or a prefix's `:`, not the end of a longer one.
+    let start = xml.match_indices(&tag).map(|(at, _)| at).find(|&at| xml[..at].ends_with(['<', ':']))? + tag.len();
     let end = start + xml[start..].find('<')?;
     xml[start..end].trim().parse().ok()
 }
@@ -430,5 +432,6 @@ mod tests {
         let xml = r#"<d:multistatus xmlns:d="DAV:"><d:response><d:propstat><d:prop><d:quota-used-bytes>100</d:quota-used-bytes><d:quota-available-bytes> 900 </d:quota-available-bytes></d:prop></d:propstat></d:response></d:multistatus>"#;
         assert_eq!((number_in(xml, "quota-used-bytes"), number_in(xml, "quota-available-bytes")), (Some(100), Some(900)));
         assert_eq!(number_in("<multistatus/>", "quota-used-bytes"), None);
+        assert_eq!(number_in("<x-quota-used-bytes>7</x-quota-used-bytes><quota-used-bytes>8</quota-used-bytes>", "quota-used-bytes"), Some(8));
     }
 }

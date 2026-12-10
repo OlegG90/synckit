@@ -116,7 +116,7 @@ only datasets that write per-device files (classes B, C, D) use it.
 | Store | Base | Revision | Conditional | Notes |
 |---|---|---|---|---|
 | **WebDAV** (`webdav`) | OpenDAL `webdav` for list / get / delete / stat; **SyncKit's own `PUT`** for writes | ETag | `Atomic` via `If-Match` / `If-None-Match: *`; `412` → `Changed` | OpenDAL's webdav refuses conditional writes (`Unsupported`); the server enforces them. Apache gives a **weak** ETag for a file under a second old: a weak tag is never kept as the revision to write against — SyncKit stats the file again once it has settled (≥ 1.5 s), and a `412` against a tag it could not strengthen is checked by content before it counts as `Changed` |
-| **Folder** (`folder`) | OpenDAL `fs` for list / get / delete; **SyncKit's own write** (a temp file in `.synckit-tmp` + rename) | `Hash` | `ContentOnly`; `IfAbsent` native | A UNC path (`\\nas\share\…`) is SMB done by Windows. A replace refused because another program has the file open (`PermissionDenied`, os error 5) is `Busy`, not a permission problem. The folder may be the person's own, so the store never creates it (a missing folder is `Offline` on every call, not an empty one) and removes its temporary folder after a write once it is empty; a write whose temporary folder another device removed meanwhile is tried again as `Busy`. OpenDAL's own write would make missing folders, the root too, so the folder's writes are SyncKit's |
+| **Folder** (`folder`) | OpenDAL `fs` for list / get / delete; **SyncKit's own write** (a temp file in `.synckit-tmp` + rename) | `Hash` | `ContentOnly`; `IfAbsent` native: the file goes in by a hard link, which refuses a name already there; a filesystem without hard links gets a check right before the rename, which a file another device makes in between still loses to | A UNC path (`\\nas\share\…`) is SMB done by Windows. A replace refused because another program has the file open (`PermissionDenied`, os error 5) is `Busy`, not a permission problem. The folder may be the person's own, so the store never creates it (a missing folder is `Offline` on every call, not an empty one) and removes its temporary folder after a write once it is empty; a write whose temporary folder another device removed meanwhile is tried again as `Busy`. OpenDAL's own write would make missing folders, the root too, so the folder's writes are SyncKit's |
 | **Dropbox** | Book Reader's client (ureq), moved as is; OpenDAL `dropbox` later, optional (§10, step 5) | `Hash` of the content | `None` now; `Atomic` (`update` mode with `rev`) with PswManager's clouds (§10, step 4) | the app's folder, flat |
 | **Google Drive** | Book Reader's client (ureq), moved as is; OpenDAL `gdrive` later, optional | `Hash` | `None` now; `CheckThenWrite` on `version` later | flat, in one of two places the app picks: the hidden app-data folder (`GoogleDrive::new`, scope `drive.appdata`), or a visible folder of the app's own (`GoogleDrive::in_folder`, scope `drive.file`) that other programs can open the files in. Duplicate names: the oldest file wins. The visible folder is found by name anywhere in the Drive (the login sees only what the app made, so a folder the person moved is still the app's) and made at the top by the first write, never by a read; two folders with the name (two devices making it at once) are both searched, and new files go to the oldest (an empty one a device made in that race is deleted). The folders found are kept in memory; a listing, and a lookup that finds nothing, look them up again, so a device that has not listed since another folder appeared may write to the copy of a name it found before until its next listing. Folders inside the app's folder are not files. Shared drives are not searched. A file another program replaced as a new file is not the app's, so the store does not see it |
 | **OneDrive** | Book Reader's client (ureq), moved as is; OpenDAL `onedrive` later, optional | `Hash` | `None` now; `Atomic` (`If-Match`) later | the app's folder, flat; a new refresh token on every refresh is kept; names with `"*:<>?|` get `_` |
@@ -268,8 +268,10 @@ next round (§5.3), which is the dataset's one more pass.
 
 ### 5.4 Network policy
 
-- The platform says whether the network is metered (§7.2). A dataset marked `wifi_only` (blobs, by default)
-  waits on a metered network without counting a failure. On the desktop every network counts as unmetered;
+- The app says whether files may move now (`Handler::files_allowed`): it weighs the network the platform
+  reports (§7.2) with the person's own choice, such as allowing mobile data; the engine never reads the
+  network itself. A dataset marked `wifi_only` (blobs, by default) waits while the app says no, without
+  counting a failure. On the desktop every network counts as unmetered;
   on the phone a network that cannot be checked counts as metered.
 
 ### 5.5 Status
@@ -515,7 +517,8 @@ and keeps it, and SyncKit's engine names stores by id only.
 
 - **Compiled out:** the app builds without its `sync` feature; none of SyncKit's stores (or their network
   code) are linked. The engine and the classes may stay, when the app's own transport runs on them.
-- **Turned off at runtime** (the app's module switch): `stop()`, then no worker. The app's data is
+- **Turned off at runtime** (the app's module switch): `stop()`, then no worker. `stop` does not wait for
+  the round in progress; `drain` first when the queued work should go. The app's data is
   untouched; `synckit.json` stays; turning it on again continues from there.
 - **A store disconnected:** its login is deleted; its files in the store stay; its jobs are dropped.
 - **Files left in a store stay readable without SyncKit:** a KDBX opens in Keepass2Android, a blob keeps its
