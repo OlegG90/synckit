@@ -7,7 +7,7 @@ updates its row in the same PR that does it here, or in a follow-up PR right aft
 | App | Repository | Tag | Features | Adoption step (spec §10) |
 |---|---|---|---|---|
 | Book Reader | [OlegG90/book-reader](https://github.com/OlegG90/book-reader) | v0.5.1 | `webdav`, `folder`, `dropbox`, `gdrive`, `onedrive` (behind the app's own `sync` feature) | 2 — done |
-| PswManager | [OlegG90/pswmanager](https://github.com/OlegG90/pswmanager) | v0.5.0 | `folder`, `webdav`, `dropbox`, `gdrive`, `onedrive` (`default-features = false`) | 3 — done; 4 (its clouds) — done |
+| PswManager | [OlegG90/pswmanager](https://github.com/OlegG90/pswmanager) | v0.5.1 | `folder`, `webdav`, `dropbox`, `gdrive`, `onedrive` (`default-features = false`) | 3 — done; 4 (its clouds) — done |
 
 ## Book Reader
 
@@ -44,8 +44,6 @@ updates its row in the same PR that does it here, or in a follow-up PR right aft
   the refresh token it reads through `Platform::credential_get` / `credential_set` / `credential_delete`,
   under the app's existing credential keys. `Kind::SignIn` and `Kind::NotConnected` become the app's
   "sign in again" state.
-- **Workaround to drop once [#55](https://github.com/OlegG90/synckit/issues/55) ships:** the app's
-  `Platform` keeps a rotated refresh token only while the login it renewed is still the stored one.
 - **Relies on the clouds' own revisions:** uploads go with `Precondition::IfAbsent` / `IfMatch`, and the
   clouds give strong revisions (from v0.5.0). Links made before the move still match, because the
   revisions the app stored are the clouds' own (Dropbox's `rev`, OneDrive's eTag, Drive's
