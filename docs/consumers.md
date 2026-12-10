@@ -7,7 +7,7 @@ updates its row in the same PR that does it here, or in a follow-up PR right aft
 | App | Repository | Tag | Features | Adoption step (spec §10) |
 |---|---|---|---|---|
 | Book Reader | [OlegG90/book-reader](https://github.com/OlegG90/book-reader) | v0.5.1 | `webdav`, `folder`, `dropbox`, `gdrive`, `onedrive` (behind the app's own `sync` feature) | 2 — done |
-| PswManager | [OlegG90/pswmanager](https://github.com/OlegG90/pswmanager) | v0.4.1 | `folder`, `webdav` (`default-features = false`) | 3 — done; 4 (its clouds) not started |
+| PswManager | [OlegG90/pswmanager](https://github.com/OlegG90/pswmanager) | v0.5.0 | `folder`, `webdav`, `dropbox`, `gdrive`, `onedrive` (`default-features = false`) | 3 — done; 4 (its clouds) — done |
 
 ## Book Reader
 
@@ -35,6 +35,21 @@ updates its row in the same PR that does it here, or in a follow-up PR right aft
   no key opens (with a fixed reason the app maps back to its own error) or that cannot be opened, and
   `Defer` while the database is locked; the app keeps the datasets that deferred and runs no pass for
   them until the unlock.
+- **Through SyncKit (step 4):** a database in Dropbox, Google Drive or OneDrive syncs the same way, as
+  class A, through the stores `Dropbox::new`, `GoogleDrive::in_folder` (a visible folder of the app's own,
+  scope `drive.file`) and `OneDrive::new`, built from `CloudSetup` with `Redirect::Loopback`; their store
+  ids are `dropbox`, `gdrive` and `onedrive`. It also lists a cloud's files with `Store::list` to offer
+  the databases there.
+- **Sign-in:** the app signs in with its own OAuth; SyncKit's `Login` only renews the access token from
+  the refresh token it reads through `Platform::credential_get` / `credential_set` / `credential_delete`,
+  under the app's existing credential keys. `Kind::SignIn` and `Kind::NotConnected` become the app's
+  "sign in again" state.
+- **Workaround to drop once [#55](https://github.com/OlegG90/synckit/issues/55) ships:** the app's
+  `Platform` keeps a rotated refresh token only while the login it renewed is still the stored one.
+- **Relies on the clouds' own revisions:** uploads go with `Precondition::IfAbsent` / `IfMatch`, and the
+  clouds give strong revisions (from v0.5.0). Links made before the move still match, because the
+  revisions the app stored are the clouds' own (Dropbox's `rev`, OneDrive's eTag, Drive's
+  `headRevisionId`).
 - **Checks a refused file again** by calling `Engine::sync_now` when the person gives another key and on
   the app's *Sync now*.
 - **Relies on the read-back after `replace_local`:** a download the app saves otherwise goes up in the
@@ -45,8 +60,10 @@ updates its row in the same PR that does it here, or in a follow-up PR right aft
 - **Migration:** existing links move over by the app answering `Differs` / `Missing` with a `Link` chosen
   from its own old sync state.
 - **API it relies on:** `Engine::sync_file` / `link_file` / `forget_file` / `sync_now`, `FileHooks`,
-  `Link`, `Verdict`, `Store::revision`, `Store`, `StoreError` and `Kind` (`Kind::Forbidden`); the stores
-  `WebDav` and `Folder`.
-- **Still its own (step 4):** a database synced with a cloud, and Android's documents.
+  `Link`, `Verdict`, `Store::revision` / `get` / `put` / `list`, `Store`, `StoreError` and `Kind`
+  (`Kind::Forbidden`, `Kind::SignIn`, `Kind::NotConnected`), `Precondition`, `Revision`; `Platform`,
+  `Network`, `Secret`; the stores `WebDav`, `Folder`, `Dropbox`, `GoogleDrive` (`in_folder`), `OneDrive`,
+  through `CloudSetup` and `Redirect` (`Login` renews the token).
+- **Still its own:** Android's documents (the system's document picker).
 - **What SyncKit must not assume:** that every change fans out to every store (one store per database),
   or that the app can always read its data (a locked database answers `Defer`).
