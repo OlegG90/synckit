@@ -6,7 +6,7 @@ updates its row in the same PR that does it here, or in a follow-up PR right aft
 
 | App | Repository | Tag | Features | Adoption step (spec §10) |
 |---|---|---|---|---|
-| Book Reader | [OlegG90/book-reader](https://github.com/OlegG90/book-reader) | v0.4.0 | `webdav`, `folder`, `dropbox`, `gdrive`, `onedrive` (behind the app's own `sync` feature) | 2 — done |
+| Book Reader | [OlegG90/book-reader](https://github.com/OlegG90/book-reader) | v0.5.0 | `webdav`, `folder`, `dropbox`, `gdrive`, `onedrive` (behind the app's own `sync` feature) | 2 — done |
 | PswManager | [OlegG90/pswmanager](https://github.com/OlegG90/pswmanager) | v0.4.1 | `folder`, `webdav` (`default-features = false`) | 3 — done; 4 (its clouds) not started |
 
 ## Book Reader
@@ -18,9 +18,12 @@ updates its row in the same PR that does it here, or in a follow-up PR right aft
 - **API it relies on:** `Store`, `StoreError` and `Kind` (`Kind::Forbidden` is an HTTP failure to it,
   so the login stays), `Job`, `Action`, `Dataset`, `Layout`, `Format`, `Register`, `Member`, `Revision`,
   `Precondition`, `Quota`; the class B / C helpers (`registers`, `members`, `record_member`, `own_members`,
-  `write_own`, `last_written`, `forget_registers`, `forget_members`, `tidy_removals`, `KEEP_MS`);
-  `Platform`, `Network`, `StoreState`; the stores `WebDav`, `Folder`, `Cloud`, `OneDrive` with `Login`,
-  `Secret`, `Redirect`, `CloudSetup`.
+  `write_own`, `last_written`, `forget_registers`, `forget_members`, `tidy_removals`, `KEEP_MS`); `Engine`
+  with `Handler` and `Event` (`drain` when the last window closes); `Platform`, `Network`, `StoreState`;
+  the stores `WebDav`, `Folder`, `Dropbox`, `GoogleDrive` (the hidden app-data folder), `OneDrive`, through
+  `Cloud` with `Login`, `Secret`, `Redirect`, `CloudSetup`.
+- **Its own cloud adapter:** it wraps the clouds in a `Store` of its own that reports `Conditional::None`
+  and takes revisions from the content (`Caps`, `Entry`), so the clouds' own revisions never reach it.
 - **Own store outside SyncKit:** KOSync's client; to the engine it is one more store id.
 - **Contract:** its released layouts in stores and its credential keys (spec §6.5, §7.2).
 
