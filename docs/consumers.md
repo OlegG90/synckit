@@ -6,7 +6,7 @@ updates its row in the same PR that does it here, or in a follow-up PR right aft
 
 | App | Repository | Tag | Features | Adoption step (spec §10) |
 |---|---|---|---|---|
-| Book Reader | [OlegG90/book-reader](https://github.com/OlegG90/book-reader) | v0.5.0 | `webdav`, `folder`, `dropbox`, `gdrive`, `onedrive` (behind the app's own `sync` feature) | 2 — done |
+| Book Reader | [OlegG90/book-reader](https://github.com/OlegG90/book-reader) | v0.5.1 | `webdav`, `folder`, `dropbox`, `gdrive`, `onedrive` (behind the app's own `sync` feature) | 2 — done |
 | PswManager | [OlegG90/pswmanager](https://github.com/OlegG90/pswmanager) | v0.4.1 | `folder`, `webdav` (`default-features = false`) | 3 — done; 4 (its clouds) not started |
 
 ## Book Reader
