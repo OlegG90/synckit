@@ -177,7 +177,27 @@ impl Login {
 
 /// How often a download is tried while the file keeps changing under it.
 #[cfg(any(feature = "gdrive", feature = "onedrive"))]
-pub(crate) const DOWNLOAD_TRIES: usize = 3;
+const DOWNLOAD_TRIES: usize = 3;
+
+/// Reads a file whose download does not name its revision: `attempt` reads
+/// the revision, downloads, and reads the revision again, answering `None`
+/// when it moved meanwhile. A file that keeps changing through
+/// `DOWNLOAD_TRIES` downloads is `Changed`.
+#[cfg(any(feature = "gdrive", feature = "onedrive"))]
+pub(crate) fn steady(path: &str, label: &str, attempt: impl Fn() -> Result<Option<(Vec<u8>, Revision)>, StoreError>) -> Result<(Vec<u8>, Revision), StoreError> {
+    for _ in 0..DOWNLOAD_TRIES {
+        if let Some(read) = attempt()? {
+            return Ok(read);
+        }
+    }
+    Err(changed(path, label))
+}
+
+/// Whether a revision read now is the one `tag` names.
+#[cfg(any(feature = "dropbox", feature = "gdrive"))]
+pub(crate) fn is_at(now: Option<Revision>, tag: &str) -> bool {
+    matches!(now, Some(Revision::Strong(now)) if now == tag)
+}
 
 /// The failure a condition that no longer holds stands for: another device
 /// wrote first.
@@ -314,7 +334,7 @@ pub(crate) mod tests {
                 false if bearer == "Bearer fresh" && !line.contains("/revoked") => (200, "ok"),
                 false => (401, "no"),
             };
-            format!("HTTP/1.1 {status} X\r\nContent-Length: {}\r\n\r\n{body}", body.len())
+            crate::http::tests::respond(status, "", body)
         });
         let mut cloud = provider(setup("key"));
         cloud.token_url = Box::leak(format!("{server}/token").into_boxed_str());

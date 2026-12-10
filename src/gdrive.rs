@@ -195,7 +195,7 @@ impl GoogleDrive {
         };
         let page = self.search(&q, "files(id,headRevisionId)", limit, None)?;
         let files = page["files"].as_array().into_iter().flatten();
-        Ok(files.filter_map(|file| Some(DriveFile { id: file["id"].as_str()?.to_string(), head: file["headRevisionId"].as_str().map(str::to_string) })).collect())
+        Ok(files.filter_map(|file| Some(DriveFile { id: file["id"].as_str()?.to_string(), head: revision_of(file).ok() })).collect())
     }
 
     /// A file's revision now, by its id; `None` when it is gone or trashed.
@@ -213,8 +213,8 @@ impl GoogleDrive {
     }
 
     /// Whether the file is at the revision `tag` now, read by its id.
-    fn at(&self, id: &str, tag: Option<&str>) -> Result<bool, StoreError> {
-        Ok(self.head(id)? == tag.map(|tag| Revision::Strong(tag.to_string())))
+    fn at(&self, id: &str, tag: &str) -> Result<bool, StoreError> {
+        Ok(cloud::is_at(self.head(id)?, tag))
     }
 
     /// Deletes a file by its id; one already gone is no failure.
@@ -261,7 +261,7 @@ impl GoogleDrive {
 /// A file found by its name: its id and its revision, if Drive named it.
 struct DriveFile {
     id: String,
-    head: Option<String>,
+    head: Option<Revision>,
 }
 
 /// The revision in a file's metadata: its `headRevisionId`, which moves with
@@ -347,19 +347,16 @@ impl Store for GoogleDrive {
     /// read before it (with the lookup by name) and after it, and the
     /// download made again if it moved.
     fn get(&self, path: &str) -> Result<(Vec<u8>, Revision), StoreError> {
-        for _ in 0..cloud::DOWNLOAD_TRIES {
+        cloud::steady(path, LABEL, || {
             let Some(file) = self.find_file(path)? else {
                 return Err(StoreError::not_found(format!("Google Drive has no {path}")));
             };
-            let before = revision_of(&serde_json::json!({ "headRevisionId": file.head }))?;
+            let before = file.head.ok_or_else(|| StoreError::data("Google Drive named no revision of the file"))?;
             let url = format!("{}?alt=media", self.file_url(&file.id));
             let reply = self.login.authorized(|bearer| http::send_file("GET", &url, &[("Authorization", bearer)], &[]))?;
             let reply = self.login.expect(reply, &[200], "Google Drive download")?;
-            if self.head(&file.id)?.as_ref() == Some(&before) {
-                return Ok((reply.body, before));
-            }
-        }
-        Err(cloud::changed(path, LABEL))
+            Ok((self.head(&file.id)?.as_ref() == Some(&before)).then_some((reply.body, before)))
+        })
     }
 
     /// Creates the file in the folder the first time, replaces it afterwards.
@@ -378,7 +375,7 @@ impl Store for GoogleDrive {
         let holds = match (&when, &file) {
             (Precondition::None, _) => true,
             (Precondition::IfAbsent, file) => file.is_none(),
-            (Precondition::IfMatch(_), Some(file)) => self.at(&file.id, tag)?,
+            (Precondition::IfMatch(_), Some(file)) => tag.map_or(Ok(false), |tag| self.at(&file.id, tag))?,
             (Precondition::IfMatch(_), None) => false,
         };
         if !holds {
@@ -414,15 +411,17 @@ impl Store for GoogleDrive {
     fn delete(&self, path: &str, when: Precondition) -> Result<(), StoreError> {
         let tag = cloud::delete_tag(&when, LABEL)?;
         let files = self.find_files(path, 10)?;
-        if tag.is_some() && !matches!(files.first(), Some(oldest) if self.at(&oldest.id, tag)?) {
-            return Err(cloud::changed(path, LABEL));
+        if let Some(tag) = tag {
+            if !matches!(files.first(), Some(oldest) if self.at(&oldest.id, tag)?) {
+                return Err(cloud::changed(path, LABEL));
+            }
         }
         files.iter().try_for_each(|file| self.delete_id(&file.id))
     }
 
     /// The revision the lookup by name names, without reading the file.
     fn revision(&self, path: &str) -> Result<Option<Revision>, StoreError> {
-        Ok(self.find_file(path)?.and_then(|file| file.head).map(Revision::Strong))
+        Ok(self.find_file(path)?.and_then(|file| file.head))
     }
 
     fn quota(&self) -> Result<Option<Quota>, StoreError> {
@@ -507,7 +506,7 @@ mod tests {
             let seen = Seen { method, path: target.path().to_string(), q, fields, body: String::from_utf8_lossy(body).into_owned() };
             let (status, reply) = answer(&seen);
             kept.lock().unwrap().push(seen);
-            format!("HTTP/1.1 {status} X\r\nContent-Length: {}\r\n\r\n{reply}", reply.len())
+            crate::http::tests::respond(status, "", &reply)
         });
         let mut drive = GoogleDrive::in_folder(Arc::new(MemPlatform::default()), setup("client"), "Notes");
         drive.api = server;

@@ -157,7 +157,7 @@ impl Store for OneDrive {
     /// which revision it sent, so the revision is read before and after it,
     /// and the download made again if it moved.
     fn get(&self, path: &str) -> Result<(Vec<u8>, Revision), StoreError> {
-        for _ in 0..cloud::DOWNLOAD_TRIES {
+        cloud::steady(path, LABEL, || {
             let Some(item) = self.item(path, "")? else {
                 return Err(StoreError::not_found(format!("OneDrive has no {path}")));
             };
@@ -170,11 +170,8 @@ impl Store for OneDrive {
             if reply.status != 200 {
                 return Err(http::from_reply("OneDrive download", &reply));
             }
-            if self.revision(path)?.as_ref() == Some(&before) {
-                return Ok((reply.body, before));
-            }
-        }
-        Err(cloud::changed(path, LABEL))
+            Ok((self.revision(path)?.as_ref() == Some(&before)).then_some((reply.body, before)))
+        })
     }
 
     /// Graph keeps the condition itself: `IfMatch` goes as `If-Match` to the
@@ -209,8 +206,8 @@ impl Store for OneDrive {
     /// `IfMatch` deletes only that revision (`If-Match`).
     fn delete(&self, path: &str, when: Precondition) -> Result<(), StoreError> {
         let tag = cloud::delete_tag(&when, LABEL)?;
-        let headers: Vec<_> = tag.map(|tag| ("If-Match", tag)).into_iter().collect();
-        let reply = self.login.send_with("DELETE", &item_url(&self.app_root(), path, ""), &headers, &[])?;
+        let if_match = tag.map(|tag| ("If-Match", tag));
+        let reply = self.login.send_with("DELETE", &item_url(&self.app_root(), path, ""), if_match.as_slice(), &[])?;
         match reply.status {
             200 | 204 => Ok(()),
             404 if tag.is_none() => Ok(()),
@@ -283,7 +280,7 @@ mod tests {
             let (status, reply) = answer(&seen);
             let reply = reply.replace("{server}", own.get().unwrap());
             kept.lock().unwrap().push(seen);
-            format!("HTTP/1.1 {status} X\r\nContent-Length: {}\r\n\r\n{reply}", reply.len())
+            crate::http::tests::respond(status, "", &reply)
         });
         address.set(server.clone()).unwrap();
         let mut onedrive = OneDrive::new(Arc::new(crate::cloud::tests::MemPlatform::default()), setup("client"));

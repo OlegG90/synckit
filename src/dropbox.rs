@@ -65,11 +65,6 @@ impl Dropbox {
             http::send_file("POST", &url, &headers, upload.unwrap_or_default())
         })
     }
-
-    /// Whether the file is no longer at `tag` (gone, or written since).
-    fn moved_from(&self, path: &str, tag: &str) -> Result<bool, StoreError> {
-        Ok(self.revision(path)? != Some(Revision::Strong(tag.to_string())))
-    }
 }
 
 /// Whether an answer says there is no such file (or no app folder yet).
@@ -85,7 +80,17 @@ fn conflict(reply: &http::Reply) -> bool {
 /// JSON for an HTTP header: Dropbox wants DEL and anything beyond ASCII
 /// escaped, as a header carries ASCII only.
 fn header_json(value: &Value) -> String {
-    value.to_string().encode_utf16().map(|u| if u < 0x7f { char::from(u as u8).to_string() } else { format!("\\u{u:04x}") }).collect()
+    use std::fmt::Write;
+    let mut header = String::new();
+    for unit in value.to_string().encode_utf16() {
+        match unit < 0x7f {
+            true => header.push(char::from(unit as u8)),
+            false => {
+                let _ = write!(header, "\\u{unit:04x}");
+            }
+        }
+    }
+    header
 }
 
 /// The revision in a file's metadata: its `rev`.
@@ -191,10 +196,10 @@ impl Store for Dropbox {
         match (reply.status, tag) {
             (200, _) => Ok(()),
             (_, None) if not_found(&reply) => Ok(()),
+            // Refused under a condition: whatever Dropbox calls it, a file
+            // gone or no longer at the revision is another device's write.
             (_, Some(_)) if not_found(&reply) => Err(cloud::changed(path, LABEL)),
-            // Refused under a condition: whatever Dropbox calls it, a file no
-            // longer at the revision is another device's write.
-            (409, Some(tag)) if self.moved_from(path, tag)? => Err(cloud::changed(path, LABEL)),
+            (409, Some(tag)) if !cloud::is_at(self.revision(path)?, tag) => Err(cloud::changed(path, LABEL)),
             _ => self.login.settle(Err(http::from_reply("Dropbox delete", &reply))),
         }
     }
@@ -266,8 +271,8 @@ mod tests {
         assert_eq!(serde_json::from_str::<Value>(&header).unwrap(), arg);
     }
 
-    /// One request as the fake Dropbox saw it: the endpoint, its arguments
-    /// (the `Dropbox-API-Arg` header or the JSON body) and the body.
+    /// One request as the fake Dropbox saw it: the endpoint and its arguments
+    /// (the `Dropbox-API-Arg` header or the JSON body).
     #[derive(Debug, Clone)]
     struct Seen {
         endpoint: String,
@@ -286,7 +291,7 @@ mod tests {
             let seen = Seen { endpoint, arg };
             let (status, extra, reply) = answer(&seen);
             kept.lock().unwrap().push(seen);
-            format!("HTTP/1.1 {status} X\r\n{extra}Content-Length: {}\r\n\r\n{reply}", reply.len())
+            crate::http::tests::respond(status, &extra, &reply)
         });
         let mut dropbox = Dropbox::new(Arc::new(crate::cloud::tests::MemPlatform::default()), setup("key"));
         (dropbox.api, dropbox.content) = (server.clone(), server);

@@ -38,7 +38,6 @@ pub struct Reply {
 
 impl Reply {
     /// A header's value, by its lowercase name.
-    #[cfg_attr(not(feature = "dropbox"), allow(dead_code))]
     pub fn header(&self, name: &str) -> Option<&str> {
         self.headers.iter().find(|(n, _)| n == name).map(|(_, v)| v.as_str())
     }
@@ -120,11 +119,12 @@ fn exchange(method: &str, url: &str, headers: &[(&str, &str)], body: &[u8], limi
                 continue;
             }
         }
-        let etag = header("etag");
-        let retry_after = header("retry-after").and_then(|v| v.trim().parse().ok());
         let headers = response.headers().iter().filter_map(|(n, v)| Some((n.as_str().to_string(), v.to_str().ok()?.to_string()))).collect();
         let body = response.body_mut().with_config().limit(limit).read_to_vec().map_err(failed)?;
-        return Ok(Reply { status, body, etag, retry_after, headers });
+        let mut reply = Reply { status, body, etag: None, retry_after: None, headers };
+        reply.etag = reply.header("etag").map(str::to_string);
+        reply.retry_after = reply.header("retry-after").and_then(|v| v.trim().parse().ok());
+        return Ok(reply);
     }
     Err(StoreError::other(format!("{} keeps sending the request on", host_of(&url))))
 }
@@ -259,6 +259,13 @@ pub(crate) mod tests {
         for host in ["example.com", "8.8.8.8", "100.200.1.1", "nas.example.org", "[2001:db8::1]"] {
             assert!(!plain_http_allowed(host), "{host}");
         }
+    }
+
+    /// An answer with `status`, further header lines (each ending in
+    /// `\r\n`) and `body`.
+    #[cfg(any(feature = "dropbox", feature = "gdrive", feature = "onedrive"))]
+    pub(crate) fn respond(status: u16, extra: &str, body: &str) -> String {
+        format!("HTTP/1.1 {status} X\r\n{extra}Content-Length: {}\r\n\r\n{body}", body.len())
     }
 
     /// A server on a free local port that gives each request, read whole,
