@@ -7,7 +7,7 @@ use crate::http;
 use crate::oauth::{self, PendingLogin, Provider, Redirect, TokenCache};
 use crate::platform::Platform;
 use crate::secret::Secret;
-use crate::store::{Precondition, Store};
+use crate::store::{Precondition, Revision, Store};
 use std::sync::Arc;
 
 /// What the app gives for a cloud (spec §7.1): its OAuth client and where the
@@ -120,19 +120,38 @@ impl Login {
     }
 
     /// The `Authorization` header for a request, wiped when dropped.
-    pub(crate) fn bearer(&self) -> Result<Secret, StoreError> {
+    fn bearer(&self) -> Result<Secret, StoreError> {
         Ok(Secret::new(format!("Bearer {}", self.access()?.expose())))
+    }
+
+    /// Makes a request with the login: `request` gets the `Authorization`
+    /// header's value. An access token the cloud turns down (401) is renewed
+    /// once and the request made again, as a token may end before the time
+    /// it was given for; a second 401 is the answer.
+    pub(crate) fn authorized(&self, request: impl Fn(&str) -> Result<http::Reply, StoreError>) -> Result<http::Reply, StoreError> {
+        let reply = self.settle(request(self.bearer()?.expose()))?;
+        if reply.status != 401 {
+            return Ok(reply);
+        }
+        self.tokens.clear();
+        self.settle(request(self.bearer()?.expose()))
     }
 
     /// Sends a request with the login, and an optional content type.
     #[cfg(any(feature = "gdrive", feature = "onedrive"))]
     pub(crate) fn send(&self, method: &str, url: &str, content_type: Option<&str>, body: &[u8]) -> Result<http::Reply, StoreError> {
-        let bearer = self.bearer()?;
-        let mut headers = vec![("Authorization", bearer.expose())];
-        if let Some(content_type) = content_type {
-            headers.push(("Content-Type", content_type));
-        }
-        self.settle(http::send(method, url, &headers, body))
+        let content_type = content_type.map(|value| ("Content-Type", value));
+        self.send_with(method, url, content_type.as_slice(), body)
+    }
+
+    /// Sends a request with the login and these headers.
+    #[cfg(any(feature = "gdrive", feature = "onedrive"))]
+    pub(crate) fn send_with(&self, method: &str, url: &str, headers: &[(&str, &str)], body: &[u8]) -> Result<http::Reply, StoreError> {
+        self.authorized(|bearer| {
+            let mut all = vec![("Authorization", bearer)];
+            all.extend_from_slice(headers);
+            http::send(method, url, &all, body)
+        })
     }
 
     /// The answer when its status is one of `ok`, else the failure it
@@ -156,11 +175,56 @@ impl Login {
     }
 }
 
-/// Refuses the conditions the clouds can't keep yet (see `Conditional::None`).
-pub(crate) fn unconditional(when: &Precondition, label: &str) -> Result<(), StoreError> {
+/// How often a download is tried while the file keeps changing under it.
+#[cfg(any(feature = "gdrive", feature = "onedrive"))]
+const DOWNLOAD_TRIES: usize = 3;
+
+/// Reads a file whose download does not name its revision: `attempt` reads
+/// the revision, downloads, and reads the revision again, answering `None`
+/// when it moved meanwhile. A file that keeps changing through
+/// `DOWNLOAD_TRIES` downloads is `Changed`.
+#[cfg(any(feature = "gdrive", feature = "onedrive"))]
+pub(crate) fn steady(path: &str, label: &str, attempt: impl Fn() -> Result<Option<(Vec<u8>, Revision)>, StoreError>) -> Result<(Vec<u8>, Revision), StoreError> {
+    for _ in 0..DOWNLOAD_TRIES {
+        if let Some(read) = attempt()? {
+            return Ok(read);
+        }
+    }
+    Err(changed(path, label))
+}
+
+/// Whether a revision read now is the one `tag` names.
+#[cfg(any(feature = "dropbox", feature = "gdrive"))]
+pub(crate) fn is_at(now: Option<Revision>, tag: &str) -> bool {
+    matches!(now, Some(Revision::Strong(now)) if now == tag)
+}
+
+/// The failure a condition that no longer holds stands for: another device
+/// wrote first.
+pub(crate) fn changed(path: &str, label: &str) -> StoreError {
+    StoreError::new(Kind::Changed, format!("{path} in {label} changed meanwhile"))
+}
+
+/// The revision a file's metadata names under `key`.
+pub(crate) fn revision_in(metadata: &serde_json::Value, key: &str, label: &str) -> Result<Revision, StoreError> {
+    metadata[key].as_str().map(|tag| Revision::Strong(tag.to_string())).ok_or_else(|| StoreError::data(format!("{label} named no revision of the file")))
+}
+
+/// The revision a delete must find, from its condition: none, or `IfMatch`'s.
+pub(crate) fn delete_tag<'a>(when: &'a Precondition, label: &str) -> Result<Option<&'a str>, StoreError> {
     match when {
-        Precondition::None => Ok(()),
-        _ => Err(StoreError::unsupported(format!("{label} writes without conditions for now"))),
+        Precondition::None => Ok(None),
+        Precondition::IfAbsent => Err(StoreError::unsupported("A delete can't wait for a file to be absent.")),
+        Precondition::IfMatch(revision) => tag(revision, label).map(Some),
+    }
+}
+
+/// The tag of a revision the cloud handed out: always a strong one. Any other
+/// kind was never this cloud's, so a condition on it is a mistake in the caller.
+pub(crate) fn tag<'a>(revision: &'a Revision, label: &str) -> Result<&'a str, StoreError> {
+    match revision {
+        Revision::Strong(tag) => Ok(tag),
+        _ => Err(StoreError::unsupported(format!("{label} names its files' versions by its own tags, not by {revision:?}"))),
     }
 }
 
@@ -262,15 +326,38 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_token_turned_down_is_renewed_once() {
+        let server = crate::http::tests::serve_requests_with_headers(|line, headers, _| {
+            let bearer = headers.iter().find(|(name, _)| name == "authorization").map(|(_, value)| value.as_str()).unwrap_or_default();
+            let (status, body) = match line.contains("/token") {
+                true => (200, r#"{"access_token":"fresh","expires_in":3600}"#),
+                false if bearer == "Bearer fresh" && !line.contains("/revoked") => (200, "ok"),
+                false => (401, "no"),
+            };
+            crate::http::tests::respond(status, "", body)
+        });
+        let mut cloud = provider(setup("key"));
+        cloud.token_url = Box::leak(format!("{server}/token").into_boxed_str());
+        let login = Login::new(cloud, Arc::new(MemPlatform::default()), setup("key"));
+        login.keep(&Secret::new("refresh")).unwrap();
+        let call = |path: &str| login.authorized(|bearer| http::send("GET", &format!("{server}{path}"), &[("Authorization", bearer)], &[]));
+        login.assume("stale");
+        assert_eq!(call("/api").unwrap().body, b"ok");
+        // A second refusal is the answer, for the caller to sort.
+        login.assume("stale");
+        assert_eq!(call("/revoked").unwrap().status, 401);
+    }
+
+    #[test]
     fn a_cloud_without_a_client_id_says_so() {
         let login = Login::new(provider(setup("")), Arc::new(MemPlatform::default()), setup(""));
         assert_eq!(login.begin().err().map(|e| e.kind), Some(Kind::Unsupported));
     }
 
     #[test]
-    fn the_clouds_write_without_conditions_in_one_folder() {
-        assert!(unconditional(&Precondition::None, "Dropbox").is_ok());
-        assert_eq!(unconditional(&Precondition::IfAbsent, "Dropbox").unwrap_err().kind, Kind::Unsupported);
+    fn the_clouds_take_only_their_own_tags_and_keep_one_folder() {
+        assert_eq!(tag(&Revision::Strong("r1".into()), "Dropbox").unwrap(), "r1");
+        assert_eq!(tag(&Revision::Hash("ab".into()), "Dropbox").unwrap_err().kind, Kind::Unsupported);
         assert!(root_only("", "Dropbox").is_ok() && root_only("/", "Dropbox").is_ok());
         assert!(root_only("books", "Dropbox").is_err());
     }

@@ -2,6 +2,8 @@
 //! folder (`appDataFolder`, scope `drive.appdata`), as they were before
 //! SyncKit, or of a visible folder of the app's own (scope `drive.file`), where
 //! other programs the person opens the files with can read and write them too.
+//! Its revisions are Drive's `headRevisionId`s. Drive has no conditional
+//! writes, so a condition is checked right before the write.
 
 use crate::cloud::{self, Cloud, CloudSetup, Login};
 use crate::error::StoreError;
@@ -161,15 +163,15 @@ impl GoogleDrive {
         }
     }
 
-    /// A file's id by its name, if there is one. Drive allows two files with
-    /// one name (two devices creating it at once); every device then picks the
+    /// A file by its name, if there is one. Drive allows two files with one
+    /// name (two devices creating it at once); every device then picks the
     /// oldest, so they all keep reading and writing the same one.
-    fn find_file(&self, name: &str) -> Result<Option<String>, StoreError> {
+    fn find_file(&self, name: &str) -> Result<Option<DriveFile>, StoreError> {
         Ok(self.find_files(name, 1)?.into_iter().next())
     }
 
-    /// The ids of the files with this name, oldest first, at most `limit`.
-    fn find_files(&self, name: &str, limit: u32) -> Result<Vec<String>, StoreError> {
+    /// The files with this name, oldest first, at most `limit`.
+    fn find_files(&self, name: &str, limit: u32) -> Result<Vec<DriveFile>, StoreError> {
         let kept = self.kept();
         if kept.is_empty() {
             return self.files_named(&self.find_folders()?, name, limit);
@@ -187,10 +189,40 @@ impl GoogleDrive {
         }
     }
 
-    fn files_named(&self, folders: &[String], name: &str, limit: u32) -> Result<Vec<String>, StoreError> {
-        match self.within(folders, &name_query(name)) {
-            Some(q) => Ok(file_ids(&self.search(&q, "files(id)", limit, None)?)),
-            None => Ok(Vec::new()),
+    fn files_named(&self, folders: &[String], name: &str, limit: u32) -> Result<Vec<DriveFile>, StoreError> {
+        let Some(q) = self.within(folders, &name_query(name)) else {
+            return Ok(Vec::new());
+        };
+        let page = self.search(&q, "files(id,headRevisionId)", limit, None)?;
+        let files = page["files"].as_array().into_iter().flatten();
+        Ok(files.filter_map(|file| Some(DriveFile { id: file["id"].as_str()?.to_string(), head: revision_of(file).ok() })).collect())
+    }
+
+    /// A file's revision now, by its id; `None` when it is gone or trashed.
+    fn head(&self, id: &str) -> Result<Option<Revision>, StoreError> {
+        let reply = self.get_url(&format!("{}?fields=headRevisionId,trashed", self.file_url(id)))?;
+        if reply.status == 404 {
+            return Ok(None);
+        }
+        let reply = self.login.expect(reply, &[200], "Google Drive file")?;
+        let file = cloud::json(&reply.body, "Google Drive file")?;
+        match file["trashed"] == true {
+            true => Ok(None),
+            false => revision_of(&file).map(Some),
+        }
+    }
+
+    /// Whether the file is at the revision `tag` now, read by its id.
+    fn at(&self, id: &str, tag: &str) -> Result<bool, StoreError> {
+        Ok(cloud::is_at(self.head(id)?, tag))
+    }
+
+    /// Deletes a file by its id; one already gone is no failure.
+    fn delete_id(&self, id: &str) -> Result<(), StoreError> {
+        let reply = self.login.send("DELETE", &self.file_url(id), None, &[])?;
+        match reply.status {
+            200 | 204 | 404 => Ok(()),
+            _ => self.login.settle(Err(http::from_reply("Google Drive delete", &reply))),
         }
     }
 
@@ -214,7 +246,7 @@ impl GoogleDrive {
         // does not show the new folder yet keeps it.
         match self.find_folders()?.into_iter().next() {
             Some(oldest) if oldest != made => {
-                let _ = self.login.send("DELETE", &self.file_url(&made), None, &[]);
+                let _ = self.delete_id(&made);
                 Ok(oldest)
             }
             Some(oldest) => Ok(oldest),
@@ -224,6 +256,18 @@ impl GoogleDrive {
             }
         }
     }
+}
+
+/// A file found by its name: its id and its revision, if Drive named it.
+struct DriveFile {
+    id: String,
+    head: Option<Revision>,
+}
+
+/// The revision in a file's metadata: its `headRevisionId`, which moves with
+/// the content only (`version` moves with metadata and sharing too).
+fn revision_of(file: &serde_json::Value) -> Result<Revision, StoreError> {
+    cloud::revision_in(file, "headRevisionId", LABEL)
 }
 
 /// A string in the Drive query language: quotes and backslashes escaped.
@@ -269,7 +313,7 @@ impl Store for GoogleDrive {
     }
 
     fn caps(&self) -> Caps {
-        Caps { conditional: Conditional::None, quota: true, needs_network: true }
+        Caps { conditional: Conditional::CheckThenWrite, quota: true, needs_network: true }
     }
 
     /// The files of the hidden folder or of the app's folders, which are
@@ -299,50 +343,85 @@ impl Store for GoogleDrive {
         }
     }
 
+    /// The download does not say which revision it sent, so the revision is
+    /// read before it (with the lookup by name) and after it, and the
+    /// download made again if it moved.
     fn get(&self, path: &str) -> Result<(Vec<u8>, Revision), StoreError> {
-        let Some(id) = self.find_file(path)? else {
-            return Err(StoreError::not_found(format!("Google Drive has no {path}")));
-        };
-        let bearer = self.login.bearer()?;
-        let url = format!("{}?alt=media", self.file_url(&id));
-        let reply = self.login.settle(http::send_file("GET", &url, &[("Authorization", bearer.expose())], &[]))?;
-        let reply = self.login.expect(reply, &[200], "Google Drive download")?;
-        let revision = Revision::of_content(&reply.body);
-        Ok((reply.body, revision))
+        cloud::steady(path, LABEL, || {
+            let Some(file) = self.find_file(path)? else {
+                return Err(StoreError::not_found(format!("Google Drive has no {path}")));
+            };
+            let before = file.head.ok_or_else(|| StoreError::data("Google Drive named no revision of the file"))?;
+            let url = format!("{}?alt=media", self.file_url(&file.id));
+            let reply = self.login.authorized(|bearer| http::send_file("GET", &url, &[("Authorization", bearer)], &[]))?;
+            let reply = self.login.expect(reply, &[200], "Google Drive download")?;
+            Ok((self.head(&file.id)?.as_ref() == Some(&before)).then_some((reply.body, before)))
+        })
     }
 
     /// Creates the file in the folder the first time, replaces it afterwards.
+    /// Drive keeps no condition itself: `IfMatch` reads the revision of the
+    /// file found by name, by its id, right before the write (a search may
+    /// lag), so a write by another device in that moment is not caught
+    /// (Drive keeps the revision it replaced in the file's history).
+    /// `IfAbsent` creates, then looks again: an older file with the name won
+    /// the race, and the one made here goes.
     fn put(&self, path: &str, data: &[u8], when: Precondition) -> Result<Revision, StoreError> {
-        cloud::unconditional(&when, LABEL)?;
-        let file_id = self.find_file(path)?;
-        let metadata = match file_id {
+        let tag = match &when {
+            Precondition::IfMatch(revision) => Some(cloud::tag(revision, LABEL)?),
+            _ => None,
+        };
+        let file = self.find_file(path)?;
+        let holds = match (&when, &file) {
+            (Precondition::None, _) => true,
+            (Precondition::IfAbsent, file) => file.is_none(),
+            (Precondition::IfMatch(_), Some(file)) => tag.map_or(Ok(false), |tag| self.at(&file.id, tag))?,
+            (Precondition::IfMatch(_), None) => false,
+        };
+        if !holds {
+            return Err(cloud::changed(path, LABEL));
+        }
+        let metadata = match file {
             Some(_) => serde_json::json!({}),
             None => serde_json::json!({ "name": path, "parents": [self.parent()?] }),
         };
         // JSON files say so; the rest is opaque.
         let content_type = if path.ends_with(".json") { "application/json" } else { "application/octet-stream" };
         let (content_type, body) = multipart_body(&metadata, data, content_type);
-        let reply = match &file_id {
-            Some(id) => self.login.send("PATCH", &format!("{}/{id}?uploadType=multipart", self.uploads_url()), Some(&content_type), &body),
-            None => self.login.send("POST", &format!("{}?uploadType=multipart", self.uploads_url()), Some(&content_type), &body),
+        let reply = match &file {
+            Some(file) => self.login.send("PATCH", &format!("{}/{}?uploadType=multipart&fields=id,headRevisionId", self.uploads_url(), file.id), Some(&content_type), &body),
+            None => self.login.send("POST", &format!("{}?uploadType=multipart&fields=id,headRevisionId", self.uploads_url()), Some(&content_type), &body),
         }?;
-        match reply.status {
-            200 => Ok(Revision::of_content(data)),
-            _ => self.login.settle(Err(http::from_reply("Google Drive upload", &reply))),
+        let reply = self.login.expect(reply, &[200], "Google Drive upload")?;
+        let written = cloud::json(&reply.body, "Google Drive upload")?;
+        let revision = revision_of(&written)?;
+        if when == Precondition::IfAbsent {
+            let made = written["id"].as_str().ok_or_else(|| StoreError::data("Google Drive named no id of the file it made"))?;
+            if self.find_file(path)?.is_some_and(|oldest| oldest.id != made) {
+                let _ = self.delete_id(made);
+                return Err(cloud::changed(path, LABEL));
+            }
         }
+        Ok(revision)
     }
 
     /// Two files may share a name (see `find_file`): every one goes, each
-    /// looked up once (a listing that lags must not loop).
+    /// looked up once (a listing that lags must not loop). `IfMatch` checks
+    /// the oldest's revision first, as `put` does.
     fn delete(&self, path: &str, when: Precondition) -> Result<(), StoreError> {
-        cloud::unconditional(&when, LABEL)?;
-        for id in self.find_files(path, 10)? {
-            let reply = self.login.send("DELETE", &self.file_url(&id), None, &[])?;
-            if !matches!(reply.status, 200 | 204 | 404) {
-                return self.login.settle(Err(http::from_reply("Google Drive delete", &reply)));
+        let tag = cloud::delete_tag(&when, LABEL)?;
+        let files = self.find_files(path, 10)?;
+        if let Some(tag) = tag {
+            if !matches!(files.first(), Some(oldest) if self.at(&oldest.id, tag)?) {
+                return Err(cloud::changed(path, LABEL));
             }
         }
-        Ok(())
+        files.iter().try_for_each(|file| self.delete_id(&file.id))
+    }
+
+    /// The revision the lookup by name names, without reading the file.
+    fn revision(&self, path: &str) -> Result<Option<Revision>, StoreError> {
+        Ok(self.find_file(path)?.and_then(|file| file.head))
     }
 
     fn quota(&self) -> Result<Option<Quota>, StoreError> {
@@ -402,12 +481,13 @@ mod tests {
     }
 
     /// One request as the fake Drive saw it: the method, the path, the decoded
-    /// query and the body.
+    /// search and fields, and the body.
     #[derive(Debug, Clone)]
     struct Seen {
         method: String,
         path: String,
         q: String,
+        fields: String,
         body: String,
     }
 
@@ -421,11 +501,12 @@ mod tests {
             let mut parts = line.split_whitespace();
             let method = parts.next().unwrap_or_default().to_string();
             let target = url::Url::parse(&format!("http://drive{}", parts.next().unwrap_or_default())).unwrap();
-            let q = target.query_pairs().find(|(k, _)| k == "q").map(|(_, v)| v.into_owned()).unwrap_or_default();
-            let seen = Seen { method, path: target.path().to_string(), q, body: String::from_utf8_lossy(body).into_owned() };
+            let param = |name: &str| target.query_pairs().find(|(k, _)| k == name).map(|(_, v)| v.into_owned()).unwrap_or_default();
+            let (q, fields) = (param("q"), param("fields"));
+            let seen = Seen { method, path: target.path().to_string(), q, fields, body: String::from_utf8_lossy(body).into_owned() };
             let (status, reply) = answer(&seen);
             kept.lock().unwrap().push(seen);
-            format!("HTTP/1.1 {status} X\r\nContent-Length: {}\r\n\r\n{reply}", reply.len())
+            crate::http::tests::respond(status, "", &reply)
         });
         let mut drive = GoogleDrive::in_folder(Arc::new(MemPlatform::default()), setup("client"), "Notes");
         drive.api = server;
@@ -451,7 +532,7 @@ mod tests {
     }
 
     fn files(ids: &[&str]) -> (u16, String) {
-        let files: Vec<_> = ids.iter().map(|id| serde_json::json!({ "id": id, "name": "db.kdbx", "size": "3" })).collect();
+        let files: Vec<_> = ids.iter().map(|id| serde_json::json!({ "id": id, "name": "db.kdbx", "size": "3", "headRevisionId": format!("r-{id}") })).collect();
         (200, serde_json::json!({ "files": files }).to_string())
     }
 
@@ -475,7 +556,7 @@ mod tests {
         let (drive, log) = fake_drive(move |seen| match (seen.method.as_str(), seen.path.as_str()) {
             ("GET", _) if is_folder_search(seen) => folders(),
             _ if is_folder_create(seen) => (200, r#"{"id":"mine"}"#.into()),
-            ("POST", "/upload/drive/v3/files") => (200, r#"{"id":"file"}"#.into()),
+            ("POST", "/upload/drive/v3/files") => (200, r#"{"id":"file","headRevisionId":"r1"}"#.into()),
             ("DELETE", "/drive/v3/files/mine") => (204, String::new()),
             _ => (500, "unexpected".into()),
         });
@@ -494,6 +575,7 @@ mod tests {
         let folders = folders_then(&["a"], &["a", "b"]);
         let (drive, log) = fake_drive(move |seen| match seen.method.as_str() {
             "GET" if is_folder_search(seen) => folders(),
+            "GET" if seen.path.ends_with("/file") && seen.fields.contains("headRevisionId") => (200, r#"{"headRevisionId":"r-file"}"#.into()),
             "GET" if seen.path.ends_with("/file") => (200, "abc".into()),
             "GET" if seen.q.contains("'b' in parents") => files(&["file"]),
             "GET" => files(&[]),
@@ -518,7 +600,7 @@ mod tests {
             ("GET", _) if is_folder_search(seen) => folders(),
             // Files in a trashed folder are trashed too: nothing is found in "old".
             ("GET", _) => files(&[]),
-            ("POST", "/upload/drive/v3/files") => (200, r#"{"id":"file"}"#.into()),
+            ("POST", "/upload/drive/v3/files") => (200, r#"{"id":"file","headRevisionId":"r1"}"#.into()),
             _ => (500, "unexpected".into()),
         });
         assert!(drive.list("").unwrap().is_empty());
@@ -527,5 +609,55 @@ mod tests {
         let upload = log.iter().find(|seen| seen.path == "/upload/drive/v3/files").unwrap();
         assert!(upload.body.contains(r#""parents":["new"]"#), "{}", upload.body);
         assert!(!log.iter().any(is_folder_create), "no folder is made");
+    }
+
+    /// A Drive whose one folder "n" holds files named by `found` (the answer
+    /// to each search by name, in turn), and whose file "f" is at `heads`
+    /// revisions in turn.
+    fn drive_with(found: Vec<&'static [&'static str]>, heads: Vec<&'static str>) -> (GoogleDrive, Arc<Mutex<Vec<Seen>>>) {
+        let (searches, looks) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        fake_drive(move |seen| match (seen.method.as_str(), seen.path.as_str()) {
+            ("GET", _) if is_folder_search(seen) => files(&["n"]),
+            ("GET", "/drive/v3/files") => files(found[searches.fetch_add(1, Ordering::SeqCst).min(found.len() - 1)]),
+            ("GET", "/drive/v3/files/f") if seen.fields.contains("headRevisionId") => {
+                (200, format!(r#"{{"headRevisionId":"{}"}}"#, heads[looks.fetch_add(1, Ordering::SeqCst).min(heads.len() - 1)]))
+            }
+            ("GET", "/drive/v3/files/f") => (200, "abc".into()),
+            ("PATCH" | "POST", path) if path.starts_with("/upload") => (200, r#"{"id":"mine","headRevisionId":"r9"}"#.into()),
+            ("DELETE", _) => (204, String::new()),
+            _ => (500, "unexpected".into()),
+        })
+    }
+
+    #[test]
+    fn a_download_is_the_revision_read_around_it() {
+        // Another device writes while the first download runs.
+        let (drive, _) = drive_with(vec![&["f"]], vec!["r-other", "r-f"]);
+        let (bytes, revision) = drive.get("db.kdbx").unwrap();
+        assert_eq!((bytes, revision), (b"abc".to_vec(), Revision::Strong("r-f".into())));
+        assert_eq!(drive.revision("db.kdbx").unwrap(), Some(Revision::Strong("r-f".into())));
+    }
+
+    #[test]
+    fn a_write_against_another_revision_is_changed_and_sends_nothing() {
+        let (drive, log) = drive_with(vec![&["f"]], vec!["r-f"]);
+        let stale = Precondition::IfMatch(Revision::Strong("r-old".into()));
+        assert_eq!(drive.put("db.kdbx", b"x", stale.clone()).unwrap_err().kind, Kind::Changed);
+        assert_eq!(drive.delete("db.kdbx", stale).unwrap_err().kind, Kind::Changed);
+        assert_eq!(drive.put("db.kdbx", b"x", Precondition::IfAbsent).unwrap_err().kind, Kind::Changed);
+        assert!(log.lock().unwrap().iter().all(|seen| seen.method == "GET"), "nothing is written");
+        let current = Precondition::IfMatch(Revision::Strong("r-f".into()));
+        assert_eq!(drive.put("db.kdbx", b"x", current).unwrap(), Revision::Strong("r9".into()));
+        assert!(log.lock().unwrap().iter().any(|seen| seen.method == "PATCH" && seen.path == "/upload/drive/v3/files/f"));
+    }
+
+    #[test]
+    fn a_create_that_lost_the_race_takes_its_file_back() {
+        // No file at first; after the create, another device's older one shows.
+        let (drive, log) = drive_with(vec![&[], &["older", "mine"]], vec!["r-f"]);
+        assert_eq!(drive.put("db.kdbx", b"x", Precondition::IfAbsent).unwrap_err().kind, Kind::Changed);
+        let log = log.lock().unwrap();
+        assert!(log.iter().any(|seen| seen.method == "DELETE" && seen.path == "/drive/v3/files/mine"), "{log:?}");
+        assert!(!log.iter().any(|seen| seen.method == "DELETE" && seen.path.ends_with("/older")));
     }
 }

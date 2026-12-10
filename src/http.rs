@@ -32,6 +32,15 @@ pub struct Reply {
     pub etag: Option<String>,
     /// The `Retry-After` header in seconds, if the answer says.
     pub retry_after: Option<u64>,
+    /// Every header, its name in lowercase.
+    pub headers: Vec<(String, String)>,
+}
+
+impl Reply {
+    /// A header's value, by its lowercase name.
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers.iter().find(|(n, _)| n == name).map(|(_, v)| v.as_str())
+    }
 }
 
 /// rustls on ring, the apps' TLS, for every HTTP client SyncKit makes.
@@ -110,10 +119,12 @@ fn exchange(method: &str, url: &str, headers: &[(&str, &str)], body: &[u8], limi
                 continue;
             }
         }
-        let etag = header("etag");
-        let retry_after = header("retry-after").and_then(|v| v.trim().parse().ok());
+        let headers = response.headers().iter().filter_map(|(n, v)| Some((n.as_str().to_string(), v.to_str().ok()?.to_string()))).collect();
         let body = response.body_mut().with_config().limit(limit).read_to_vec().map_err(failed)?;
-        return Ok(Reply { status, body, etag, retry_after });
+        let mut reply = Reply { status, body, etag: None, retry_after: None, headers };
+        reply.etag = reply.header("etag").map(str::to_string);
+        reply.retry_after = reply.header("retry-after").and_then(|v| v.trim().parse().ok());
+        return Ok(reply);
     }
     Err(StoreError::other(format!("{} keeps sending the request on", host_of(&url))))
 }
@@ -215,7 +226,7 @@ pub(crate) mod tests {
     use super::*;
 
     fn reply(status: u16) -> Reply {
-        Reply { status, body: b"nope".to_vec(), etag: None, retry_after: Some(120) }
+        Reply { status, body: b"nope".to_vec(), etag: None, retry_after: Some(120), headers: Vec::new() }
     }
 
     #[test]
@@ -250,6 +261,13 @@ pub(crate) mod tests {
         }
     }
 
+    /// An answer with `status`, further header lines (each ending in
+    /// `\r\n`) and `body`.
+    #[cfg(any(feature = "dropbox", feature = "gdrive", feature = "onedrive"))]
+    pub(crate) fn respond(status: u16, extra: &str, body: &str) -> String {
+        format!("HTTP/1.1 {status} X\r\n{extra}Content-Length: {}\r\n\r\n{body}", body.len())
+    }
+
     /// A server on a free local port that gives each request, read whole,
     /// the answer `answer` makes from its first line.
     pub(crate) fn serve(answer: impl Fn(&str) -> String + Send + 'static) -> String {
@@ -258,6 +276,11 @@ pub(crate) mod tests {
 
     /// The same, with the answer made from the first line and the body.
     pub(crate) fn serve_requests(answer: impl Fn(&str, &[u8]) -> String + Send + 'static) -> String {
+        serve_requests_with_headers(move |line, _, body| answer(line, body))
+    }
+
+    /// The same, with the headers too, their names in lowercase.
+    pub(crate) fn serve_requests_with_headers(answer: impl Fn(&str, &[(String, String)], &[u8]) -> String + Send + 'static) -> String {
         use std::io::{BufRead, BufReader, Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = format!("http://{}", listener.local_addr().unwrap());
@@ -267,17 +290,18 @@ pub(crate) mod tests {
                 let mut line = String::new();
                 reader.read_line(&mut line).unwrap();
                 // The body is read too: closing on an unread body resets the connection.
-                let mut length = 0;
+                let mut headers = Vec::new();
                 let mut header = String::new();
                 while reader.read_line(&mut header).is_ok_and(|n| n > 2) {
-                    if let Some(value) = header.to_ascii_lowercase().strip_prefix("content-length:") {
-                        length = value.trim().parse().unwrap_or(0);
+                    if let Some((name, value)) = header.split_once(':') {
+                        headers.push((name.trim().to_ascii_lowercase(), value.trim().to_string()));
                     }
                     header.clear();
                 }
+                let length = headers.iter().find(|(name, _)| name == "content-length").and_then(|(_, value)| value.parse().ok()).unwrap_or(0);
                 let mut body = vec![0; length];
                 let _ = reader.read_exact(&mut body);
-                let _ = (&stream).write_all(answer(&line, &body).as_bytes());
+                let _ = (&stream).write_all(answer(&line, &headers, &body).as_bytes());
             }
         });
         address
