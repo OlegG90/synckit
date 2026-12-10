@@ -3,7 +3,7 @@
 //! writes keep their conditions themselves.
 
 use crate::cloud::{self, Cloud, CloudSetup, Login};
-use crate::error::{Kind, StoreError};
+use crate::error::StoreError;
 use crate::http;
 use crate::oauth::Provider;
 use crate::platform::Platform;
@@ -34,8 +34,9 @@ pub(crate) fn provider(setup: CloudSetup) -> Provider {
 /// The app's Dropbox folder.
 pub struct Dropbox {
     login: Login,
-    /// Where the API and the content calls answer (a local server in tests).
+    /// Where the API answers (a local server in tests).
     api: String,
+    /// Where the calls that move a file's bytes answer.
     content: String,
 }
 
@@ -52,15 +53,16 @@ impl Dropbox {
     }
 
     /// A call that moves a file's bytes: its arguments go in the
-    /// `Dropbox-API-Arg` header, the bytes in the body or the answer.
-    fn transfer(&self, endpoint: &str, arg: &Value, body: &[u8]) -> Result<http::Reply, StoreError> {
+    /// `Dropbox-API-Arg` header, the bytes of an upload in the body (`None`
+    /// for a download, whose bytes are the answer).
+    fn transfer(&self, endpoint: &str, arg: &Value, upload: Option<&[u8]>) -> Result<http::Reply, StoreError> {
         let (url, arg) = (format!("{}/{endpoint}", self.content), header_json(arg));
         self.login.authorized(|bearer| {
             let mut headers = vec![("Authorization", bearer), ("Dropbox-API-Arg", &arg)];
-            if !body.is_empty() {
+            if upload.is_some() {
                 headers.push(("Content-Type", "application/octet-stream"));
             }
-            http::send_file("POST", &url, &headers, body)
+            http::send_file("POST", &url, &headers, upload.unwrap_or_default())
         })
     }
 
@@ -86,14 +88,9 @@ fn header_json(value: &Value) -> String {
     value.to_string().encode_utf16().map(|u| if u < 0x7f { char::from(u as u8).to_string() } else { format!("\\u{u:04x}") }).collect()
 }
 
-/// The revision in a file's metadata.
+/// The revision in a file's metadata: its `rev`.
 fn rev_of(metadata: &Value) -> Result<Revision, StoreError> {
-    metadata["rev"].as_str().map(|rev| Revision::Strong(rev.to_string())).ok_or_else(|| StoreError::data("Dropbox named no revision of the file"))
-}
-
-/// The failure a condition that no longer holds stands for.
-fn changed(path: &str) -> StoreError {
-    StoreError::new(Kind::Changed, format!("{path} in Dropbox changed meanwhile"))
+    cloud::revision_in(metadata, "rev", LABEL)
 }
 
 /// A file's path in the app folder.
@@ -154,7 +151,7 @@ impl Store for Dropbox {
 
     /// The bytes and the revision they are: the answer names it.
     fn get(&self, path: &str) -> Result<(Vec<u8>, Revision), StoreError> {
-        let reply = self.transfer("files/download", &json!({ "path": path_of(path) }), &[])?;
+        let reply = self.transfer("files/download", &json!({ "path": path_of(path) }), None)?;
         match reply.status {
             200 => {
                 let metadata = reply.header("dropbox-api-result").and_then(|result| serde_json::from_str(result).ok()).unwrap_or(Value::Null);
@@ -174,11 +171,11 @@ impl Store for Dropbox {
             Precondition::IfMatch(revision) => (json!({ ".tag": "update", "update": cloud::tag(revision, LABEL)? }), true),
         };
         let arg = json!({ "path": path_of(path), "mode": mode, "autorename": false, "mute": true, "strict_conflict": strict });
-        let reply = self.transfer("files/upload", &arg, data)?;
+        let reply = self.transfer("files/upload", &arg, Some(data))?;
         match reply.status {
             200 => rev_of(&cloud::json(&reply.body, "Dropbox upload")?),
             // An update of a file that is gone lost to a delete.
-            _ if conflict(&reply) || (strict && not_found(&reply)) => Err(changed(path)),
+            _ if conflict(&reply) || (strict && not_found(&reply)) => Err(cloud::changed(path, LABEL)),
             _ => self.login.settle(Err(http::from_reply("Dropbox upload", &reply))),
         }
     }
@@ -186,11 +183,7 @@ impl Store for Dropbox {
     /// `IfMatch` deletes only that revision (`parent_rev`).
     fn delete(&self, path: &str, when: Precondition) -> Result<(), StoreError> {
         let mut arg = json!({ "path": path_of(path) });
-        let tag = match &when {
-            Precondition::None => None,
-            Precondition::IfAbsent => return Err(StoreError::unsupported("A delete can't wait for a file to be absent.")),
-            Precondition::IfMatch(revision) => Some(cloud::tag(revision, LABEL)?),
-        };
+        let tag = cloud::delete_tag(&when, LABEL)?;
         if let Some(tag) = tag {
             arg["parent_rev"] = json!(tag);
         }
@@ -198,10 +191,10 @@ impl Store for Dropbox {
         match (reply.status, tag) {
             (200, _) => Ok(()),
             (_, None) if not_found(&reply) => Ok(()),
-            (_, Some(_)) if not_found(&reply) => Err(changed(path)),
+            (_, Some(_)) if not_found(&reply) => Err(cloud::changed(path, LABEL)),
             // Refused under a condition: whatever Dropbox calls it, a file no
             // longer at the revision is another device's write.
-            (409, Some(tag)) if self.moved_from(path, tag)? => Err(changed(path)),
+            (409, Some(tag)) if self.moved_from(path, tag)? => Err(cloud::changed(path, LABEL)),
             _ => self.login.settle(Err(http::from_reply("Dropbox delete", &reply))),
         }
     }
@@ -236,6 +229,7 @@ impl Store for Dropbox {
 mod tests {
     use super::*;
     use crate::cloud::tests::setup;
+    use crate::error::Kind;
     use crate::oauth::Redirect;
 
     #[test]

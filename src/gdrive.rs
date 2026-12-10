@@ -6,7 +6,7 @@
 //! writes, so a condition is checked right before the write.
 
 use crate::cloud::{self, Cloud, CloudSetup, Login};
-use crate::error::{Kind, StoreError};
+use crate::error::StoreError;
 use crate::http;
 use crate::oauth::{self, Provider};
 use crate::platform::Platform;
@@ -20,8 +20,6 @@ const APP_DATA_SCOPE: &str = "https://www.googleapis.com/auth/drive.appdata";
 /// Only the files and folders the app made.
 const APP_FILES_SCOPE: &str = "https://www.googleapis.com/auth/drive.file";
 const FOLDER_TYPE: &str = "application/vnd.google-apps.folder";
-/// How often a download is tried while the file keeps changing under it.
-const DOWNLOAD_TRIES: usize = 3;
 
 /// Google as an OAuth provider: one scope, with a refresh token and the
 /// consent screen that hands one out.
@@ -214,6 +212,11 @@ impl GoogleDrive {
         }
     }
 
+    /// Whether the file is at the revision `tag` now, read by its id.
+    fn at(&self, id: &str, tag: Option<&str>) -> Result<bool, StoreError> {
+        Ok(self.head(id)? == tag.map(|tag| Revision::Strong(tag.to_string())))
+    }
+
     /// Deletes a file by its id; one already gone is no failure.
     fn delete_id(&self, id: &str) -> Result<(), StoreError> {
         let reply = self.login.send("DELETE", &self.file_url(id), None, &[])?;
@@ -261,22 +264,10 @@ struct DriveFile {
     head: Option<String>,
 }
 
-impl DriveFile {
-    /// Whether the file is at the revision `tag`.
-    fn at(&self, tag: &str) -> bool {
-        self.head.as_deref() == Some(tag)
-    }
-}
-
 /// The revision in a file's metadata: its `headRevisionId`, which moves with
 /// the content only (`version` moves with metadata and sharing too).
 fn revision_of(file: &serde_json::Value) -> Result<Revision, StoreError> {
-    file["headRevisionId"].as_str().map(|head| Revision::Strong(head.to_string())).ok_or_else(|| StoreError::data("Google Drive named no revision of the file"))
-}
-
-/// The failure a condition that no longer holds stands for.
-fn changed(path: &str) -> StoreError {
-    StoreError::new(Kind::Changed, format!("{path} in Google Drive changed meanwhile"))
+    cloud::revision_in(file, "headRevisionId", LABEL)
 }
 
 /// A string in the Drive query language: quotes and backslashes escaped.
@@ -356,11 +347,11 @@ impl Store for GoogleDrive {
     /// read before it (with the lookup by name) and after it, and the
     /// download made again if it moved.
     fn get(&self, path: &str) -> Result<(Vec<u8>, Revision), StoreError> {
-        for _ in 0..DOWNLOAD_TRIES {
+        for _ in 0..cloud::DOWNLOAD_TRIES {
             let Some(file) = self.find_file(path)? else {
                 return Err(StoreError::not_found(format!("Google Drive has no {path}")));
             };
-            let before = file.head.map(Revision::Strong).ok_or_else(|| StoreError::data("Google Drive named no revision of the file"))?;
+            let before = revision_of(&serde_json::json!({ "headRevisionId": file.head }))?;
             let url = format!("{}?alt=media", self.file_url(&file.id));
             let reply = self.login.authorized(|bearer| http::send_file("GET", &url, &[("Authorization", bearer)], &[]))?;
             let reply = self.login.expect(reply, &[200], "Google Drive download")?;
@@ -368,15 +359,16 @@ impl Store for GoogleDrive {
                 return Ok((reply.body, before));
             }
         }
-        Err(StoreError::new(Kind::Busy, format!("{path} in Google Drive keeps changing while it is read")))
+        Err(cloud::changed(path, LABEL))
     }
 
     /// Creates the file in the folder the first time, replaces it afterwards.
-    /// Drive keeps no condition itself: `IfMatch` reads the revision with the
-    /// lookup right before the write, so a write by another device in that
-    /// moment is not caught (Drive keeps the revision it replaced in the
-    /// file's history). `IfAbsent` creates, then looks again: an older file
-    /// with the name won the race, and the one made here goes.
+    /// Drive keeps no condition itself: `IfMatch` reads the revision of the
+    /// file found by name, by its id, right before the write (a search may
+    /// lag), so a write by another device in that moment is not caught
+    /// (Drive keeps the revision it replaced in the file's history).
+    /// `IfAbsent` creates, then looks again: an older file with the name won
+    /// the race, and the one made here goes.
     fn put(&self, path: &str, data: &[u8], when: Precondition) -> Result<Revision, StoreError> {
         let tag = match &when {
             Precondition::IfMatch(revision) => Some(cloud::tag(revision, LABEL)?),
@@ -386,10 +378,11 @@ impl Store for GoogleDrive {
         let holds = match (&when, &file) {
             (Precondition::None, _) => true,
             (Precondition::IfAbsent, file) => file.is_none(),
-            (Precondition::IfMatch(_), file) => file.as_ref().is_some_and(|file| tag.is_some_and(|tag| file.at(tag))),
+            (Precondition::IfMatch(_), Some(file)) => self.at(&file.id, tag)?,
+            (Precondition::IfMatch(_), None) => false,
         };
         if !holds {
-            return Err(changed(path));
+            return Err(cloud::changed(path, LABEL));
         }
         let metadata = match file {
             Some(_) => serde_json::json!({}),
@@ -406,10 +399,10 @@ impl Store for GoogleDrive {
         let written = cloud::json(&reply.body, "Google Drive upload")?;
         let revision = revision_of(&written)?;
         if when == Precondition::IfAbsent {
-            let made = written["id"].as_str().unwrap_or_default();
+            let made = written["id"].as_str().ok_or_else(|| StoreError::data("Google Drive named no id of the file it made"))?;
             if self.find_file(path)?.is_some_and(|oldest| oldest.id != made) {
                 let _ = self.delete_id(made);
-                return Err(changed(path));
+                return Err(cloud::changed(path, LABEL));
             }
         }
         Ok(revision)
@@ -419,16 +412,10 @@ impl Store for GoogleDrive {
     /// looked up once (a listing that lags must not loop). `IfMatch` checks
     /// the oldest's revision first, as `put` does.
     fn delete(&self, path: &str, when: Precondition) -> Result<(), StoreError> {
-        let tag = match &when {
-            Precondition::None => None,
-            Precondition::IfAbsent => return Err(StoreError::unsupported("A delete can't wait for a file to be absent.")),
-            Precondition::IfMatch(revision) => Some(cloud::tag(revision, LABEL)?),
-        };
+        let tag = cloud::delete_tag(&when, LABEL)?;
         let files = self.find_files(path, 10)?;
-        if let Some(tag) = tag {
-            if !files.first().is_some_and(|file| file.at(tag)) {
-                return Err(changed(path));
-            }
+        if tag.is_some() && !matches!(files.first(), Some(oldest) if self.at(&oldest.id, tag)?) {
+            return Err(cloud::changed(path, LABEL));
         }
         files.iter().try_for_each(|file| self.delete_id(&file.id))
     }
@@ -654,7 +641,7 @@ mod tests {
 
     #[test]
     fn a_write_against_another_revision_is_changed_and_sends_nothing() {
-        let (drive, log) = drive_with(vec![&["f"]], vec![]);
+        let (drive, log) = drive_with(vec![&["f"]], vec!["r-f"]);
         let stale = Precondition::IfMatch(Revision::Strong("r-old".into()));
         assert_eq!(drive.put("db.kdbx", b"x", stale.clone()).unwrap_err().kind, Kind::Changed);
         assert_eq!(drive.delete("db.kdbx", stale).unwrap_err().kind, Kind::Changed);
@@ -668,7 +655,7 @@ mod tests {
     #[test]
     fn a_create_that_lost_the_race_takes_its_file_back() {
         // No file at first; after the create, another device's older one shows.
-        let (drive, log) = drive_with(vec![&[], &["older", "mine"]], vec![]);
+        let (drive, log) = drive_with(vec![&[], &["older", "mine"]], vec!["r-f"]);
         assert_eq!(drive.put("db.kdbx", b"x", Precondition::IfAbsent).unwrap_err().kind, Kind::Changed);
         let log = log.lock().unwrap();
         assert!(log.iter().any(|seen| seen.method == "DELETE" && seen.path == "/drive/v3/files/mine"), "{log:?}");

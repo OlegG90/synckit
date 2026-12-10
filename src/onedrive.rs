@@ -4,7 +4,7 @@
 //! condition itself (`If-Match`).
 
 use crate::cloud::{self, Cloud, CloudSetup, Login};
-use crate::error::{Kind, StoreError};
+use crate::error::StoreError;
 use crate::http;
 use crate::oauth::Provider;
 use crate::platform::Platform;
@@ -52,16 +52,26 @@ impl OneDrive {
         format!("{}/me/drive/special/approot", self.graph)
     }
 
-    /// A file's metadata; `None` when there is no such file (a folder by
-    /// that name is none either).
-    fn item(&self, path: &str) -> Result<Option<Value>, StoreError> {
-        let reply = self.login.send("GET", &item_url(&self.app_root(), path, ""), None, &[])?;
+    /// A file's metadata (only the fields `select` names, all if it is
+    /// empty); `None` when there is no such file (a folder by that name is
+    /// none either).
+    fn item(&self, path: &str, select: &str) -> Result<Option<Value>, StoreError> {
+        let reply = self.login.send("GET", &item_url(&self.app_root(), path, select), None, &[])?;
         if reply.status == 404 {
             return Ok(None);
         }
         let reply = self.login.expect(reply, &[200], "OneDrive file")?;
         let item = cloud::json(&reply.body, "OneDrive file")?;
         Ok(item.get("file").is_some().then_some(item))
+    }
+
+    /// The address of a file's bytes by its id, so a write reaches that
+    /// file or none (a write by name would make a deleted file again).
+    fn content_by_id(&self, item: &Value) -> Result<String, StoreError> {
+        let id = item["id"].as_str().ok_or_else(|| StoreError::data("OneDrive named no id of the file"))?;
+        let mut url = url::Url::parse(&format!("{}/me/drive/items", self.graph)).map_err(|e| StoreError::unsupported(e.to_string()))?;
+        url.path_segments_mut().map_err(|_| StoreError::unsupported("Graph's address has no path"))?.push(id).push("content");
+        Ok(url.to_string())
     }
 
     /// Whether the bytes may be fetched from `address`: over https, as Graph
@@ -71,18 +81,13 @@ impl OneDrive {
     }
 }
 
+/// The fields a file's revision needs.
+const REVISION_FIELDS: &str = "?$select=id,eTag,file";
+
 /// The revision in an item's metadata: its `eTag`.
 fn etag_of(item: &Value) -> Result<Revision, StoreError> {
-    item["eTag"].as_str().map(|etag| Revision::Strong(etag.to_string())).ok_or_else(|| StoreError::data("OneDrive named no revision of the file"))
+    cloud::revision_in(item, "eTag", LABEL)
 }
-
-/// The failure a condition that no longer holds stands for.
-fn changed(path: &str) -> StoreError {
-    StoreError::new(Kind::Changed, format!("{path} in OneDrive changed meanwhile"))
-}
-
-/// How often a download is tried while the file keeps changing under it.
-const DOWNLOAD_TRIES: usize = 3;
 
 /// A file's name in the app folder. OneDrive refuses some characters that file
 /// names may have (`"*:<>?|`); they become `_`, the same way every time, so a
@@ -152,8 +157,8 @@ impl Store for OneDrive {
     /// which revision it sent, so the revision is read before and after it,
     /// and the download made again if it moved.
     fn get(&self, path: &str) -> Result<(Vec<u8>, Revision), StoreError> {
-        for _ in 0..DOWNLOAD_TRIES {
-            let Some(item) = self.item(path)? else {
+        for _ in 0..cloud::DOWNLOAD_TRIES {
+            let Some(item) = self.item(path, "")? else {
                 return Err(StoreError::not_found(format!("OneDrive has no {path}")));
             };
             let before = etag_of(&item)?;
@@ -169,44 +174,47 @@ impl Store for OneDrive {
                 return Ok((reply.body, before));
             }
         }
-        Err(StoreError::new(Kind::Busy, format!("{path} in OneDrive keeps changing while it is read")))
+        Err(cloud::changed(path, LABEL))
     }
 
-    /// Graph keeps the condition itself: `IfMatch` goes as `If-Match`,
-    /// `IfAbsent` as a create that fails on a file already there.
+    /// Graph keeps the condition itself: `IfMatch` goes as `If-Match` to the
+    /// file found by name, by its id; `IfAbsent` as a create that fails on a
+    /// file already there.
     fn put(&self, path: &str, data: &[u8], when: Precondition) -> Result<Revision, StoreError> {
-        let (behavior, tag) = match &when {
-            Precondition::None => ("replace", None),
-            Precondition::IfAbsent => ("fail", None),
-            Precondition::IfMatch(revision) => ("replace", Some(cloud::tag(revision, LABEL)?)),
+        let by_name = |behavior: &str| item_url(&self.app_root(), path, &format!(":/content?@microsoft.graph.conflictBehavior={behavior}"));
+        let (url, tag) = match &when {
+            Precondition::None => (by_name("replace"), None),
+            Precondition::IfAbsent => (by_name("fail"), None),
+            Precondition::IfMatch(revision) => {
+                let tag = cloud::tag(revision, LABEL)?;
+                let Some(item) = self.item(path, REVISION_FIELDS)? else {
+                    return Err(cloud::changed(path, LABEL));
+                };
+                (self.content_by_id(&item)?, Some(tag))
+            }
         };
-        let url = item_url(&self.app_root(), path, &format!(":/content?@microsoft.graph.conflictBehavior={behavior}"));
         let mut headers = vec![("Content-Type", "application/octet-stream")];
         headers.extend(tag.map(|tag| ("If-Match", tag)));
         let reply = self.login.send_with("PUT", &url, &headers, data)?;
         match reply.status {
             200 | 201 => etag_of(&cloud::json(&reply.body, "OneDrive upload")?),
-            409 if behavior == "fail" => Err(changed(path)),
-            // `If-Match` on a file that is gone lost to a delete; a 412 is a
+            409 if when == Precondition::IfAbsent => Err(cloud::changed(path, LABEL)),
+            // A file gone since it was found lost to a delete; a 412 is a
             // newer revision.
-            404 | 412 if tag.is_some() => Err(changed(path)),
+            404 | 412 if tag.is_some() => Err(cloud::changed(path, LABEL)),
             _ => self.login.settle(Err(http::from_reply("OneDrive upload", &reply))),
         }
     }
 
     /// `IfMatch` deletes only that revision (`If-Match`).
     fn delete(&self, path: &str, when: Precondition) -> Result<(), StoreError> {
-        let tag = match &when {
-            Precondition::None => None,
-            Precondition::IfAbsent => return Err(StoreError::unsupported("A delete can't wait for a file to be absent.")),
-            Precondition::IfMatch(revision) => Some(cloud::tag(revision, LABEL)?),
-        };
+        let tag = cloud::delete_tag(&when, LABEL)?;
         let headers: Vec<_> = tag.map(|tag| ("If-Match", tag)).into_iter().collect();
         let reply = self.login.send_with("DELETE", &item_url(&self.app_root(), path, ""), &headers, &[])?;
         match reply.status {
             200 | 204 => Ok(()),
             404 if tag.is_none() => Ok(()),
-            404 | 412 => Err(changed(path)),
+            404 | 412 => Err(cloud::changed(path, LABEL)),
             _ => self.login.settle(Err(http::from_reply("OneDrive delete", &reply))),
         }
     }
@@ -215,7 +223,7 @@ impl Store for OneDrive {
     /// for that only costs class A a read, as it decides by content (`cTag`,
     /// which moves with the content only, is not taken by `If-Match`).
     fn revision(&self, path: &str) -> Result<Option<Revision>, StoreError> {
-        self.item(path)?.map(|item| etag_of(&item)).transpose()
+        self.item(path, REVISION_FIELDS)?.map(|item| etag_of(&item)).transpose()
     }
 
     fn quota(&self) -> Result<Option<Quota>, StoreError> {
@@ -230,6 +238,7 @@ impl Store for OneDrive {
 mod tests {
     use super::*;
     use crate::cloud::tests::setup;
+    use crate::error::Kind;
 
     #[test]
     fn the_authorize_address_asks_personal_accounts_for_the_app_folder() {
@@ -306,7 +315,7 @@ mod tests {
         let (onedrive, log) = fake_onedrive(|seen| match (seen.target.contains("Behavior=fail"), seen.if_match.as_deref()) {
             (true, _) => (409, r#"{"error": {"code": "nameAlreadyExists"}}"#.into()),
             (_, Some("e1")) => (412, r#"{"error": {"code": "preconditionFailed"}}"#.into()),
-            _ => (200, r#"{"eTag": "e9"}"#.into()),
+            _ => (200, r#"{"id": "i1", "file": {}, "eTag": "e9"}"#.into()),
         });
         assert_eq!(onedrive.put("db.bin", b"x", Precondition::IfAbsent).unwrap_err().kind, Kind::Changed);
         assert_eq!(onedrive.put("db.bin", b"x", Precondition::IfMatch(Revision::Strong("e1".into()))).unwrap_err().kind, Kind::Changed);
@@ -314,8 +323,10 @@ mod tests {
         assert_eq!(onedrive.delete("db.bin", Precondition::IfMatch(Revision::Strong("e1".into()))).unwrap_err().kind, Kind::Changed);
         assert_eq!(onedrive.put("db.bin", b"x", Precondition::IfMatch(Revision::of_content(b"x"))).unwrap_err().kind, Kind::Unsupported);
         let log = log.lock().unwrap();
-        assert_eq!(log.len(), 4, "a hash is refused before any request");
-        assert_eq!((log[2].if_match.as_deref(), log[3].method.as_str()), (Some("e8"), "DELETE"));
+        assert_eq!(log.len(), 6, "a hash is refused before any request");
+        // A write under `If-Match` goes to the file found, by its id.
+        assert_eq!((log[4].if_match.as_deref(), log[4].target.as_str()), (Some("e8"), "/me/drive/items/i1/content"));
+        assert_eq!(log[5].method, "DELETE");
     }
 
     #[test]

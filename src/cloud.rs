@@ -7,7 +7,7 @@ use crate::http;
 use crate::oauth::{self, PendingLogin, Provider, Redirect, TokenCache};
 use crate::platform::Platform;
 use crate::secret::Secret;
-use crate::store::{Revision, Store};
+use crate::store::{Precondition, Revision, Store};
 use std::sync::Arc;
 
 /// What the app gives for a cloud (spec §7.1): its OAuth client and where the
@@ -172,6 +172,30 @@ impl Login {
             self.tokens.clear();
         }
         result
+    }
+}
+
+/// How often a download is tried while the file keeps changing under it.
+#[cfg(any(feature = "gdrive", feature = "onedrive"))]
+pub(crate) const DOWNLOAD_TRIES: usize = 3;
+
+/// The failure a condition that no longer holds stands for: another device
+/// wrote first.
+pub(crate) fn changed(path: &str, label: &str) -> StoreError {
+    StoreError::new(Kind::Changed, format!("{path} in {label} changed meanwhile"))
+}
+
+/// The revision a file's metadata names under `key`.
+pub(crate) fn revision_in(metadata: &serde_json::Value, key: &str, label: &str) -> Result<Revision, StoreError> {
+    metadata[key].as_str().map(|tag| Revision::Strong(tag.to_string())).ok_or_else(|| StoreError::data(format!("{label} named no revision of the file")))
+}
+
+/// The revision a delete must find, from its condition: none, or `IfMatch`'s.
+pub(crate) fn delete_tag<'a>(when: &'a Precondition, label: &str) -> Result<Option<&'a str>, StoreError> {
+    match when {
+        Precondition::None => Ok(None),
+        Precondition::IfAbsent => Err(StoreError::unsupported("A delete can't wait for a file to be absent.")),
+        Precondition::IfMatch(revision) => tag(revision, label).map(Some),
     }
 }
 
