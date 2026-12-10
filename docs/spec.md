@@ -181,7 +181,9 @@ One error type for every store; each kind has one handling in the engine (§5.3)
   `drive.appdata` (the app's choice, by the constructor, §4.2), OneDrive `Files.ReadWrite.AppFolder`. The
   scope is part of the grant: moving a store from one Drive scope to the other takes a new sign-in or a
   new credential key.
-- The newest refresh token is always the one kept. An access token lives in memory only.
+- The newest refresh token of the login still kept is always the one kept: a renewal that ends after a
+  disconnect or a new sign-in keeps neither its refresh token nor its access token, and starts over from
+  what is kept now. An access token lives in memory only.
 - **Shape.** The app gives each cloud a `CloudSetup { client_id, client_secret, redirect, credential_key }`,
   `redirect` one of `Loopback { port, path }` or `Scheme { uri, pending_key }`. A cloud (`trait Cloud: Store`)
   has a `Login`: `connected`; `begin`, which gives the address to open; `finish`, which waits on the
@@ -539,7 +541,7 @@ and keeps it, and SyncKit's engine names stores by id only.
 - **Turned off at runtime** (the app's module switch): `stop()`, then no worker. `stop` does not wait for
   the round in progress; `drain` first when the queued work should go. The app's data is
   untouched; `synckit.json` stays; turning it on again continues from there.
-- **A store disconnected:** its login is deleted; its files in the store stay; its jobs are dropped.
+- **A store disconnected:** its login is deleted (a renewal in flight does not bring it back); its files in the store stay; its jobs are dropped.
 - **Files left in a store stay readable without SyncKit:** a KDBX opens in Keepass2Android, a blob keeps its
   name, JSON records are plain JSON.
 
