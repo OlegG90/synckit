@@ -96,20 +96,21 @@ struct Caps {
 
 | Kind | From | Usable as `IfMatch` |
 |---|---|---|
-| `Strong(tag)` | an ETag, Dropbox `rev`, Drive `version` | yes |
+| `Strong(tag)` | an ETag, Dropbox `rev`, Drive `headRevisionId`, OneDrive `eTag` | yes |
 | `Weak(tag)` | an ETag marked `W/` | **no** — see §4.2 |
 | `Hash(sha256)` | the content itself (a folder has no tags) | by comparing content |
 
 `revision(path)` names a file's version without reading it; `None` when the store cannot say, or there is no
-such file. By default the store cannot say; WebDAV answers with a stat (`PROPFIND`, depth 0). A folder and the
-clouds keep the default: their listings name no revisions.
+such file. By default the store cannot say; WebDAV answers with a stat (`PROPFIND`, depth 0), the clouds with
+the file's metadata (one call). A folder keeps the default. A condition on a kind of revision the store never
+hands out (a `Hash` on a cloud) is `Unsupported`: a mistake in the caller.
 
 **Conditional writes.** `Atomic`: the store refuses a write whose condition fails (WebDAV `If-Match`,
 Dropbox `update` with `rev`, OneDrive `If-Match`). `CheckThenWrite`: SyncKit reads the revision right before
 the write (Google Drive). `ContentOnly`: a folder — SyncKit compares the content hash before the replace.
 `IfAbsent` is supported everywhere that has conditions (create without overwriting). `None`: the store
-writes without conditions (the clouds, for now, §4.2); `IfMatch` and `IfAbsent` there are `Unsupported`, so
-only datasets that write per-device files (classes B, C, D) use it.
+writes without conditions; `IfMatch` and `IfAbsent` there are `Unsupported`, so only datasets that write
+per-device files (classes B, C, D) use it. None of SyncKit's stores is `None`; an app's own store may be.
 
 ### 4.2 Stores
 
@@ -117,15 +118,31 @@ only datasets that write per-device files (classes B, C, D) use it.
 |---|---|---|---|---|
 | **WebDAV** (`webdav`) | OpenDAL `webdav` for list / get / delete / stat; **SyncKit's own `PUT`** for writes | ETag | `Atomic` via `If-Match` / `If-None-Match: *`; `412` → `Changed` | OpenDAL's webdav refuses conditional writes (`Unsupported`); the server enforces them. Apache gives a **weak** ETag for a file under a second old: a weak tag is never kept as the revision to write against — SyncKit stats the file again once it has settled (≥ 1.5 s), and a `412` against a tag it could not strengthen is checked by content before it counts as `Changed` |
 | **Folder** (`folder`) | OpenDAL `fs` for list / get / delete; **SyncKit's own write** (a temp file in `.synckit-tmp` + rename) | `Hash` | `ContentOnly`; `IfAbsent` native: the file goes in by a hard link, which refuses a name already there; a filesystem without hard links gets a check right before the rename, which a file another device makes in between still loses to | A UNC path (`\\nas\share\…`) is SMB done by Windows. A replace refused because another program has the file open (`PermissionDenied`, os error 5) is `Busy`, not a permission problem. The folder may be the person's own, so the store never creates it (a missing folder is `Offline` on every call, not an empty one) and removes its temporary folder after a write once it is empty; a write whose temporary folder another device removed meanwhile is tried again as `Busy`. OpenDAL's own write would make missing folders, the root too, so the folder's writes are SyncKit's |
-| **Dropbox** | Book Reader's client (ureq), moved as is; OpenDAL `dropbox` later, optional (§10, step 5) | `Hash` of the content | `None` now; `Atomic` (`update` mode with `rev`) with PswManager's clouds (§10, step 4) | the app's folder, flat |
-| **Google Drive** | Book Reader's client (ureq), moved as is; OpenDAL `gdrive` later, optional | `Hash` | `None` now; `CheckThenWrite` on `version` later | flat, in one of two places the app picks: the hidden app-data folder (`GoogleDrive::new`, scope `drive.appdata`), or a visible folder of the app's own (`GoogleDrive::in_folder`, scope `drive.file`) that other programs can open the files in. Duplicate names: the oldest file wins. The visible folder is found by name anywhere in the Drive (the login sees only what the app made, so a folder the person moved is still the app's) and made at the top by the first write, never by a read; two folders with the name (two devices making it at once) are both searched, and new files go to the oldest (an empty one a device made in that race is deleted). The folders found are kept in memory; a listing, and a lookup that finds nothing, look them up again, so a device that has not listed since another folder appeared may write to the copy of a name it found before until its next listing. Folders inside the app's folder are not files. Shared drives are not searched. A file another program replaced as a new file is not the app's, so the store does not see it |
-| **OneDrive** | Book Reader's client (ureq), moved as is; OpenDAL `onedrive` later, optional | `Hash` | `None` now; `Atomic` (`If-Match`) later | the app's folder, flat; a new refresh token on every refresh is kept; names with `"*:<>?|` get `_` |
+| **Dropbox** | Book Reader's client (ureq), moved as is; OpenDAL `dropbox` later, optional (§10, step 5) | `rev` (from the download's `Dropbox-API-Result`, an upload's answer, `get_metadata`) | `Atomic`: `IfMatch` is `update` mode with that `rev` and strict conflicts, `IfAbsent` `add` mode; a conflict is `Changed`; a delete names `parent_rev` | the app's folder, flat; a `Dropbox-API-Arg` header is ASCII (anything beyond is escaped) |
+| **Google Drive** | Book Reader's client (ureq), moved as is; OpenDAL `gdrive` later, optional | `headRevisionId` (it moves with the content only; `version` moves with metadata and sharing too) | `CheckThenWrite`: `IfMatch` finds the file by name and reads its revision by id right before the update (a search may lag; a read by id does not), so a write by another device in that moment is not caught (as on a folder, §6.1), and Drive keeps the revision it replaced in the file's history; `IfAbsent` creates, then looks again, and if an older file with the name shows, the one just made is deleted and the answer is `Changed` (the oldest wins); a search that does not show the other device's file yet lets both stand, and the oldest wins from then on. A download reads the revision before (with the lookup) and after it, and is made again if it moved | flat, in one of two places the app picks: the hidden app-data folder (`GoogleDrive::new`, scope `drive.appdata`), or a visible folder of the app's own (`GoogleDrive::in_folder`, scope `drive.file`) that other programs can open the files in. Duplicate names: the oldest file wins. The visible folder is found by name anywhere in the Drive (the login sees only what the app made, so a folder the person moved is still the app's) and made at the top by the first write, never by a read; two folders with the name (two devices making it at once) are both searched, and new files go to the oldest (an empty one a device made in that race is deleted). The folders found are kept in memory; a listing, and a lookup that finds nothing, look them up again, so a device that has not listed since another folder appeared may write to the copy of a name it found before until its next listing. Folders inside the app's folder are not files. Shared drives are not searched. A file another program replaced as a new file is not the app's, so the store does not see it |
+| **OneDrive** | Book Reader's client (ureq), moved as is; OpenDAL `onedrive` later, optional | `eTag` (it also moves on metadata changes; a spurious `Changed` costs class A only a read, and `cTag` is not taken by `If-Match`) | `Atomic`: `IfMatch` is `If-Match` on the file found by name, written by its id, so a file deleted meanwhile is never made again (`412`, or a file gone, is `Changed`), `IfAbsent` a create with `conflictBehavior=fail` (`409` is `Changed`). A download reads the item before and after it (the bytes come from a short-lived https address that does not name the revision), and is made again if the `eTag` moved | the app's folder, flat; a new refresh token on every refresh is kept; names with `"*:<>?|` get `_` |
 | **Platform document** (`document`) | the app (§4.6) | `Hash` | `ContentOnly` | Android SAF; one file |
 
-**The clouds come from Book Reader first.** Its three clients already work on Windows and the phone; they
-move into SyncKit behind `Store` unchanged (ureq, rustls on ring) and SyncKit's OAuth replaces the app's.
-They write per-device files only, so they have no conditional writes yet; those come from PswManager's
-clients when its clouds move. Rebuilding the clouds on OpenDAL is a separate, optional step.
+**The clouds came from Book Reader first.** Its three clients moved into SyncKit behind `Store` unchanged
+(ureq, rustls on ring) and SyncKit's OAuth replaced the app's. Their conditional writes came with PswManager's
+clouds (§10, step 4); settling the two apps' clients left these rules:
+
+- **Files by name**, in the app's folder. An app that kept a cloud file by its id maps it to its name once
+  when it moves to SyncKit. A file renamed in the cloud is then a missing one (`NotFound`; for class A,
+  `Missing`), never one written over.
+- **A token the cloud turns down (401) is renewed once** and the request made again; only a second 401 is
+  `SignIn`. A token may end before the time it was given for, and asking the person to sign in again for
+  that would be wrong.
+- **Errors:** a cloud's answers are sorted into the kinds of §4.3 (a rate limit, `5xx`, a full account) as
+  WebDAV's are; the engine retries, not the client.
+- **Drive duplicates:** the oldest file with a name wins (`IfAbsent` included, above).
+- **A read costs a call more** on Google Drive and OneDrive: the revision after the download, as the download
+  does not name it. Every read pays it, per-device files too: one kind of read is simpler than two, and the
+  call is small next to the download. A file that keeps changing through three downloads is `Changed`.
+- **Names:** a Drive search quotes `\` and `'`; OneDrive's refused characters become `_`; Dropbox's
+  arguments are sent as ASCII JSON.
+
+Rebuilding the clouds on OpenDAL is a separate, optional step.
 
 SMB from Android is not supported (no SMB service in OpenDAL 0.59): the phone reaches the same NAS folder
 through WebDAV.
@@ -138,7 +155,7 @@ One error type for every store; each kind has one handling in the engine (§5.3)
 |---|---|---|
 | `NotConnected` | no login kept | the store is skipped, not failed |
 | `Offline` | no answer (network, timeout, refused connection) | retry with back-off |
-| `SignIn` | the login was turned down (expired or revoked token, wrong password) | stop for that store; status asks to sign in again |
+| `SignIn` | the login was turned down (a revoked token, or one turned down again after a renewal; a wrong password) | stop for that store; status asks to sign in again |
 | `Forbidden` | the login was accepted, but may not do this here (a read-only share, a folder the account may not write to; HTTP 403) | retry with back-off; status shows the failure; the store is not stopped and the login is kept |
 | `Changed` | a condition failed: someone else wrote first | start the job again from its decision |
 | `Busy` | the file is in use (a folder replace refused) | retry soon: 25 ms steps for up to 1 s, then back-off |
@@ -368,9 +385,10 @@ For data that is one file with a format-defined merge (KDBX).
   must not call them for its own file. What
   SyncKit remembers is kept per dataset and store in `synckit.json`, after every pass whatever it returned,
   and written only when it changed. A pass starts again from its decision on `Changed`, up to 5 times. A
-  refused remote file fails as `Data`. A store without conditional writes (the clouds, for now) answers
-  `Unsupported` before anything is read. On a folder (`ContentOnly`) the condition is a
-  comparison right before the replace, so a write by another device in that moment is not caught.
+  refused remote file fails as `Data`. A store without conditional writes (`Conditional::None`) answers
+  `Unsupported` before anything is read. On a folder (`ContentOnly`) and on Google Drive
+  (`CheckThenWrite`) the condition is a check right before the write, so a write by another device in that
+  moment is not caught.
 - **What the app shows.** `Deferred` and a refused file (`Data`) are the app's to show: the store's state
   does not tell them (§5.5). Its `run` may return `Ok` for `Deferred`, so the job is not retried.
 
@@ -578,7 +596,7 @@ every store an app syncs with, the clouds included; how an app gets there depend
 | 1 | This specification | done (29.11.2026) |
 | 2 | **Book Reader, all at once:** WebDAV and a folder through SyncKit; its engine and classes B, C, D become SyncKit's; **its three clouds move over as they are** (§4.2). KOSync's client stays the app's; to the engine it is one more store id, so there is one engine | done (7.12.2026): SyncKit v0.1.0, Book Reader PR #154 |
 | 3 | **PswManager, in parts:** WebDAV and a folder through SyncKit, class A with its KeePass merge as the hook. A database synced with a cloud keeps the app's own code for now | done (8.12.2026): SyncKit v0.4.0, PswManager PRs #436, #437 |
-| 4 | **PswManager's clouds** move onto SyncKit's clients: the differences between the two apps' cloud code are listed and settled first (errors, retries, Drive duplicates, name escaping), and the conditional uploads class A needs are added | when PswManager's cloud code has to change |
+| 4 | **PswManager's clouds** move onto SyncKit's clients: the differences between the two apps' cloud code are listed and settled first (errors, retries, Drive duplicates, name escaping), and the conditional uploads class A needs are added | SyncKit's part done (10.12.2026): the differences settled (§4.2) and the clouds' conditional writes added; PswManager moves when its cloud code has to change |
 | 5 | Clouds rebuilt on OpenDAL — optional, only for a reason (a fix OpenDAL already has, less code); its conditional writes confirmed per cloud first | when there is a reason |
 | 6 | A new app uses SyncKit from its first day | a new app with sync |
 

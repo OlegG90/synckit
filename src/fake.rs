@@ -38,7 +38,7 @@ struct State {
     /// A write answers with a weak tag, as Apache does for a file under a
     /// second old.
     weak_tags: bool,
-    /// The store writes without conditions, as the clouds do for now.
+    /// The store writes without conditions (`Conditional::None`).
     unconditional: bool,
 }
 
