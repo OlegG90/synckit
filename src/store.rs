@@ -6,7 +6,8 @@ use crate::error::StoreError;
 /// What a store says identifies a version of a file.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Revision {
-    /// A tag the store compares strongly: an ETag, Dropbox's `rev`, Drive's `version`.
+    /// A tag the store compares strongly: an ETag, Dropbox's `rev`, Drive's
+    /// `headRevisionId`, OneDrive's `eTag`.
     Strong(String),
     /// An ETag marked `W/`: never written against as it is (spec §4.2).
     Weak(String),
@@ -55,9 +56,9 @@ pub enum Conditional {
     CheckThenWrite,
     /// SyncKit compares the content's hash before the replace.
     ContentOnly,
-    /// Not yet: the clouds write per-device files only, and their conditional
-    /// uploads come with PswManager's clouds (spec §10, step 4). `IfMatch`
-    /// and `IfAbsent` are `Unsupported` there.
+    /// The store writes without conditions: `IfMatch` and `IfAbsent` are
+    /// `Unsupported`, so it serves only per-device files (classes B, C, D).
+    /// None of SyncKit's stores is like this; an app's own may be.
     None,
 }
 

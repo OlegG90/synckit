@@ -1,15 +1,19 @@
 //! Dropbox: the files of the app's own Dropbox folder (an app with app-folder
-//! access), through its HTTP API. Moved from Book Reader as it was.
+//! access), through its HTTP API. Its revisions are Dropbox's `rev`, and its
+//! writes keep their conditions themselves.
 
 use crate::cloud::{self, Cloud, CloudSetup, Login};
-use crate::error::StoreError;
+use crate::error::{Kind, StoreError};
 use crate::http;
 use crate::oauth::Provider;
 use crate::platform::Platform;
 use crate::store::{self, Caps, Conditional, Entry, Precondition, Quota, Revision, Store};
+use serde_json::{json, Value};
 use std::sync::Arc;
 
 const LABEL: &str = "Dropbox";
+const API: &str = "https://api.dropboxapi.com/2";
+const CONTENT: &str = "https://content.dropboxapi.com/2";
 
 /// Dropbox as an OAuth provider: a public client (no secret) asking for a
 /// refresh token.
@@ -30,38 +34,66 @@ pub(crate) fn provider(setup: CloudSetup) -> Provider {
 /// The app's Dropbox folder.
 pub struct Dropbox {
     login: Login,
+    /// Where the API and the content calls answer (a local server in tests).
+    api: String,
+    content: String,
 }
 
 impl Dropbox {
     /// Dropbox with the app's client (its app key) and credential keys.
     pub fn new(platform: Arc<dyn Platform>, setup: CloudSetup) -> Self {
-        Dropbox { login: Login::new(provider(setup.clone()), platform, setup) }
+        Dropbox { login: Login::new(provider(setup.clone()), platform, setup), api: API.to_string(), content: CONTENT.to_string() }
     }
 
-    /// Posts to the API with the login; a content call's arguments go in the
-    /// `Dropbox-API-Arg` header, the others' in the JSON body.
-    fn call(&self, url: &str, arg: Option<&serde_json::Value>, content_type: Option<&str>, body: &[u8]) -> Result<http::Reply, StoreError> {
-        let bearer = self.login.bearer()?;
-        let arg = arg.map(serde_json::Value::to_string);
-        let mut headers = vec![("Authorization", bearer.expose())];
-        if let Some(content_type) = content_type {
-            headers.push(("Content-Type", content_type));
-        }
-        if let Some(arg) = &arg {
-            headers.push(("Dropbox-API-Arg", arg));
-        }
-        http::send("POST", url, &headers, body)
+    /// A JSON call to the API (`endpoint` like `files/delete_v2`).
+    fn rpc(&self, endpoint: &str, body: Value) -> Result<http::Reply, StoreError> {
+        let (url, body) = (format!("{}/{endpoint}", self.api), body.to_string());
+        self.login.authorized(|bearer| http::send("POST", &url, &[("Authorization", bearer), ("Content-Type", "application/json")], body.as_bytes()))
     }
 
-    /// A JSON call to the API.
-    fn rpc(&self, url: &str, body: serde_json::Value) -> Result<http::Reply, StoreError> {
-        self.call(url, None, Some("application/json"), body.to_string().as_bytes())
+    /// A call that moves a file's bytes: its arguments go in the
+    /// `Dropbox-API-Arg` header, the bytes in the body or the answer.
+    fn transfer(&self, endpoint: &str, arg: &Value, body: &[u8]) -> Result<http::Reply, StoreError> {
+        let (url, arg) = (format!("{}/{endpoint}", self.content), header_json(arg));
+        self.login.authorized(|bearer| {
+            let mut headers = vec![("Authorization", bearer), ("Dropbox-API-Arg", &arg)];
+            if !body.is_empty() {
+                headers.push(("Content-Type", "application/octet-stream"));
+            }
+            http::send_file("POST", &url, &headers, body)
+        })
+    }
+
+    /// Whether the file is no longer at `tag` (gone, or written since).
+    fn moved_from(&self, path: &str, tag: &str) -> Result<bool, StoreError> {
+        Ok(self.revision(path)? != Some(Revision::Strong(tag.to_string())))
     }
 }
 
 /// Whether an answer says there is no such file (or no app folder yet).
 fn not_found(reply: &http::Reply) -> bool {
     reply.status == 409 && String::from_utf8_lossy(&reply.body).contains("not_found")
+}
+
+/// Whether an answer says a write met another file or version (`path/conflict/..`).
+fn conflict(reply: &http::Reply) -> bool {
+    reply.status == 409 && String::from_utf8_lossy(&reply.body).contains("conflict")
+}
+
+/// JSON for an HTTP header: Dropbox wants DEL and anything beyond ASCII
+/// escaped, as a header carries ASCII only.
+fn header_json(value: &Value) -> String {
+    value.to_string().encode_utf16().map(|u| if u < 0x7f { char::from(u as u8).to_string() } else { format!("\\u{u:04x}") }).collect()
+}
+
+/// The revision in a file's metadata.
+fn rev_of(metadata: &Value) -> Result<Revision, StoreError> {
+    metadata["rev"].as_str().map(|rev| Revision::Strong(rev.to_string())).ok_or_else(|| StoreError::data("Dropbox named no revision of the file"))
+}
+
+/// The failure a condition that no longer holds stands for.
+fn changed(path: &str) -> StoreError {
+    StoreError::new(Kind::Changed, format!("{path} in Dropbox changed meanwhile"))
 }
 
 /// A file's path in the app folder.
@@ -85,17 +117,17 @@ impl Store for Dropbox {
     }
 
     fn caps(&self) -> Caps {
-        Caps { conditional: Conditional::None, quota: true, needs_network: true }
+        Caps { conditional: Conditional::Atomic, quota: true, needs_network: true }
     }
 
     fn list(&self, dir: &str) -> Result<Vec<Entry>, StoreError> {
         cloud::root_only(dir, LABEL)?;
         self.login.settle((|| {
             let mut entries = Vec::new();
-            let mut url = "https://api.dropboxapi.com/2/files/list_folder";
-            let mut body = serde_json::json!({ "path": "" });
+            let mut endpoint = "files/list_folder";
+            let mut body = json!({ "path": "" });
             loop {
-                let reply = self.rpc(url, body)?;
+                let reply = self.rpc(endpoint, body)?;
                 // An app folder nothing was ever written to doesn't exist yet.
                 if not_found(&reply) {
                     return Ok(entries);
@@ -114,49 +146,84 @@ impl Store for Dropbox {
                     return Ok(entries);
                 }
                 // The rest of a long folder comes page by page.
-                url = "https://api.dropboxapi.com/2/files/list_folder/continue";
-                body = serde_json::json!({ "cursor": page["cursor"] });
+                endpoint = "files/list_folder/continue";
+                body = json!({ "cursor": page["cursor"] });
             }
         })())
     }
 
+    /// The bytes and the revision they are: the answer names it.
     fn get(&self, path: &str) -> Result<(Vec<u8>, Revision), StoreError> {
-        let arg = serde_json::json!({ "path": path_of(path) });
-        let bearer = self.login.bearer()?;
-        let headers = [("Authorization", bearer.expose()), ("Dropbox-API-Arg", &arg.to_string())];
-        let reply = self.login.settle(http::send_file("POST", "https://content.dropboxapi.com/2/files/download", &headers, &[]))?;
+        let reply = self.transfer("files/download", &json!({ "path": path_of(path) }), &[])?;
         match reply.status {
             200 => {
-                let revision = Revision::of_content(&reply.body);
-                Ok((reply.body, revision))
+                let metadata = reply.header("dropbox-api-result").and_then(|result| serde_json::from_str(result).ok()).unwrap_or(Value::Null);
+                Ok((reply.body, rev_of(&metadata)?))
             }
             _ if not_found(&reply) => Err(StoreError::not_found(format!("Dropbox has no {path}"))),
             _ => self.login.settle(Err(http::from_reply("Dropbox download", &reply))),
         }
     }
 
+    /// Dropbox keeps the condition itself: `IfMatch` replaces only that
+    /// revision (`update`, strict conflicts), `IfAbsent` only adds.
     fn put(&self, path: &str, data: &[u8], when: Precondition) -> Result<Revision, StoreError> {
-        cloud::unconditional(&when, LABEL)?;
-        let arg = serde_json::json!({ "path": path_of(path), "mode": "overwrite", "autorename": false, "mute": true });
-        let reply = self.login.settle(self.call("https://content.dropboxapi.com/2/files/upload", Some(&arg), Some("application/octet-stream"), data))?;
+        let (mode, strict) = match &when {
+            Precondition::None => (json!("overwrite"), false),
+            Precondition::IfAbsent => (json!("add"), false),
+            Precondition::IfMatch(revision) => (json!({ ".tag": "update", "update": cloud::tag(revision, LABEL)? }), true),
+        };
+        let arg = json!({ "path": path_of(path), "mode": mode, "autorename": false, "mute": true, "strict_conflict": strict });
+        let reply = self.transfer("files/upload", &arg, data)?;
         match reply.status {
-            200 => Ok(Revision::of_content(data)),
+            200 => rev_of(&cloud::json(&reply.body, "Dropbox upload")?),
+            // An update of a file that is gone lost to a delete.
+            _ if conflict(&reply) || (strict && not_found(&reply)) => Err(changed(path)),
             _ => self.login.settle(Err(http::from_reply("Dropbox upload", &reply))),
         }
     }
 
+    /// `IfMatch` deletes only that revision (`parent_rev`).
     fn delete(&self, path: &str, when: Precondition) -> Result<(), StoreError> {
-        cloud::unconditional(&when, LABEL)?;
-        let reply = self.login.settle(self.rpc("https://api.dropboxapi.com/2/files/delete_v2", serde_json::json!({ "path": path_of(path) })))?;
-        match reply.status {
-            200 => Ok(()),
-            _ if not_found(&reply) => Ok(()),
+        let mut arg = json!({ "path": path_of(path) });
+        let tag = match &when {
+            Precondition::None => None,
+            Precondition::IfAbsent => return Err(StoreError::unsupported("A delete can't wait for a file to be absent.")),
+            Precondition::IfMatch(revision) => Some(cloud::tag(revision, LABEL)?),
+        };
+        if let Some(tag) = tag {
+            arg["parent_rev"] = json!(tag);
+        }
+        let reply = self.rpc("files/delete_v2", arg)?;
+        match (reply.status, tag) {
+            (200, _) => Ok(()),
+            (_, None) if not_found(&reply) => Ok(()),
+            (_, Some(_)) if not_found(&reply) => Err(changed(path)),
+            // Refused under a condition: whatever Dropbox calls it, a file no
+            // longer at the revision is another device's write.
+            (409, Some(tag)) if self.moved_from(path, tag)? => Err(changed(path)),
             _ => self.login.settle(Err(http::from_reply("Dropbox delete", &reply))),
         }
     }
 
+    fn revision(&self, path: &str) -> Result<Option<Revision>, StoreError> {
+        let reply = self.rpc("files/get_metadata", json!({ "path": path_of(path) }))?;
+        match reply.status {
+            200 => {
+                let metadata = cloud::json(&reply.body, "Dropbox file")?;
+                // A folder by that name is no file.
+                match metadata[".tag"] == "file" {
+                    true => rev_of(&metadata).map(Some),
+                    false => Ok(None),
+                }
+            }
+            _ if not_found(&reply) => Ok(None),
+            _ => self.login.settle(Err(http::from_reply("Dropbox file", &reply))),
+        }
+    }
+
     fn quota(&self) -> Result<Option<Quota>, StoreError> {
-        let reply = self.login.settle(self.call("https://api.dropboxapi.com/2/users/get_space_usage", None, Some("application/json"), b"null"))?;
+        let reply = self.rpc("users/get_space_usage", Value::Null)?;
         let reply = self.login.expect(reply, &[200], "Dropbox space")?;
         let usage = cloud::json(&reply.body, "Dropbox space")?;
         // A team account shares its space: its own `used` counts against the team's.
@@ -191,8 +258,83 @@ mod tests {
 
     #[test]
     fn a_missing_file_is_told_from_a_conflict() {
-        let reply = |body: &str| http::Reply { status: 409, body: body.as_bytes().to_vec(), etag: None, retry_after: None };
+        let reply = |body: &str| http::Reply { status: 409, body: body.as_bytes().to_vec(), etag: None, retry_after: None, headers: Vec::new() };
         assert!(not_found(&reply(r#"{"error_summary": "path/not_found/.."}"#)));
         assert!(!not_found(&reply(r#"{"error_summary": "path/conflict/file/.."}"#)));
+        assert!(conflict(&reply(r#"{"error_summary": "path/conflict/file/.."}"#)));
+    }
+
+    #[test]
+    fn a_header_argument_is_ascii() {
+        let arg = json!({ "path": "/Нотатки é.bin" });
+        let header = header_json(&arg);
+        assert!(header.is_ascii(), "{header}");
+        assert_eq!(serde_json::from_str::<Value>(&header).unwrap(), arg);
+    }
+
+    /// One request as the fake Dropbox saw it: the endpoint, its arguments
+    /// (the `Dropbox-API-Arg` header or the JSON body) and the body.
+    #[derive(Debug, Clone)]
+    struct Seen {
+        endpoint: String,
+        arg: Value,
+    }
+
+    /// A Dropbox whose API is a local server: `answer` gives each request's
+    /// status, extra headers and body, and every request is kept.
+    fn fake_dropbox(answer: impl Fn(&Seen) -> (u16, String, String) + Send + 'static) -> (Dropbox, Arc<std::sync::Mutex<Vec<Seen>>>) {
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let kept = log.clone();
+        let server = crate::http::tests::serve_requests_with_headers(move |line, headers, body| {
+            let endpoint = line.split_whitespace().nth(1).unwrap_or_default().trim_start_matches('/').to_string();
+            let arg = headers.iter().find(|(name, _)| name == "dropbox-api-arg").map(|(_, value)| serde_json::from_str(value).unwrap());
+            let arg = arg.unwrap_or_else(|| serde_json::from_slice(body).unwrap_or(Value::Null));
+            let seen = Seen { endpoint, arg };
+            let (status, extra, reply) = answer(&seen);
+            kept.lock().unwrap().push(seen);
+            format!("HTTP/1.1 {status} X\r\n{extra}Content-Length: {}\r\n\r\n{reply}", reply.len())
+        });
+        let mut dropbox = Dropbox::new(Arc::new(crate::cloud::tests::MemPlatform::default()), setup("key"));
+        (dropbox.api, dropbox.content) = (server.clone(), server);
+        dropbox.login.assume("token");
+        (dropbox, log)
+    }
+
+    #[test]
+    fn a_download_is_the_revision_dropbox_names() {
+        let (dropbox, _) = fake_dropbox(|_| (200, "Dropbox-API-Result: {\"rev\": \"a1\"}\r\n".into(), "abc".into()));
+        let (bytes, revision) = dropbox.get("db.bin").unwrap();
+        assert_eq!((bytes, revision), (b"abc".to_vec(), Revision::Strong("a1".into())));
+    }
+
+    #[test]
+    fn writes_carry_their_condition_and_a_lost_one_is_changed() {
+        let (dropbox, log) = fake_dropbox(|seen| match seen.arg["mode"][".tag"].as_str() {
+            Some("update") => (409, String::new(), r#"{"error_summary": "path/conflict/file/.."}"#.into()),
+            _ => (200, String::new(), r#"{"rev": "b2"}"#.into()),
+        });
+        assert_eq!(dropbox.put("db.bin", b"x", Precondition::IfAbsent).unwrap(), Revision::Strong("b2".into()));
+        assert_eq!(dropbox.put("db.bin", b"x", Precondition::IfMatch(Revision::Strong("a1".into()))).unwrap_err().kind, Kind::Changed);
+        assert_eq!(dropbox.put("db.bin", b"x", Precondition::None).unwrap(), Revision::Strong("b2".into()));
+        let hash = Precondition::IfMatch(Revision::of_content(b"x"));
+        assert_eq!(dropbox.put("db.bin", b"x", hash).unwrap_err().kind, Kind::Unsupported);
+        let log = log.lock().unwrap();
+        assert_eq!(log[0].arg["mode"], json!("add"));
+        assert_eq!((log[1].arg["mode"]["update"].as_str(), log[1].arg["strict_conflict"].as_bool()), (Some("a1"), Some(true)));
+        assert_eq!(log[2].arg["mode"], json!("overwrite"));
+        assert_eq!(log.len(), 3, "a hash is refused before any request");
+    }
+
+    #[test]
+    fn a_delete_under_a_condition_names_the_revision_and_a_moved_file_is_changed() {
+        let (dropbox, log) = fake_dropbox(|seen| match seen.endpoint.as_str() {
+            "files/delete_v2" => (409, String::new(), r#"{"error_summary": "path_write/.."}"#.into()),
+            "files/get_metadata" => (200, String::new(), r#"{".tag": "file", "rev": "c3"}"#.into()),
+            _ => (500, String::new(), "unexpected".into()),
+        });
+        let refused = dropbox.delete("db.bin", Precondition::IfMatch(Revision::Strong("a1".into())));
+        assert_eq!(refused.unwrap_err().kind, Kind::Changed);
+        assert_eq!(log.lock().unwrap()[0].arg["parent_rev"], json!("a1"));
+        assert_eq!(dropbox.revision("db.bin").unwrap(), Some(Revision::Strong("c3".into())));
     }
 }
