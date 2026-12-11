@@ -4,7 +4,7 @@
 //! beside it, so its revision is the hash of its content.
 
 use crate::error::{Kind, StoreError};
-use crate::store::{sha256_hex, Caps, Conditional, Entry, Precondition, Quota, Revision, Store, MAX_FILE_BYTES};
+use crate::store::{Caps, Conditional, Entry, Precondition, Quota, Revision, Store, MAX_FILE_BYTES};
 
 /// A document the app reaches through its platform. The app picks the error
 /// kinds (spec §4.6): `NotFound` when the document is gone, `SignIn` when
@@ -118,12 +118,12 @@ impl Store for DocumentStore {
                 return Err(StoreError::unsupported("A document is known by its content, not by tags."));
             }
         }
-        let now = self.content()?;
-        let holds = match (&when, &now) {
-            (Precondition::None, _) => true,
-            (Precondition::IfAbsent, now) => now.is_none(),
-            (Precondition::IfMatch(Revision::Hash(hash)), Some(bytes)) => sha256_hex(bytes) == *hash,
-            (Precondition::IfMatch(_), _) => false,
+        // Only the answer is kept: the content goes before the replace.
+        let now = self.content()?.map(|bytes| Revision::of_content(&bytes));
+        let holds = match &when {
+            Precondition::None => true,
+            Precondition::IfAbsent => now.is_none(),
+            Precondition::IfMatch(revision) => now.as_ref() == Some(revision),
         };
         if !holds {
             return Err(self.changed());
