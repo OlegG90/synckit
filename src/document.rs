@@ -4,10 +4,7 @@
 //! beside it, so its revision is the hash of its content.
 
 use crate::error::{Kind, StoreError};
-use crate::store::{sha256_hex, Caps, Conditional, Entry, Precondition, Quota, Revision, Store};
-
-/// The most a document may hold (spec §8, as a cloud's file).
-const MAX_BYTES: usize = 300 * 1024 * 1024;
+use crate::store::{sha256_hex, Caps, Conditional, Entry, Precondition, Quota, Revision, Store, MAX_FILE_BYTES};
 
 /// A document the app reaches through its platform. The app picks the error
 /// kinds (spec §4.6): `NotFound` when the document is gone, `SignIn` when
@@ -28,15 +25,17 @@ pub struct DocumentStore {
 }
 
 impl DocumentStore {
-    /// The store over `document`, holding the one file `name`.
+    /// The store over `document`, holding the one file `name` (a file name,
+    /// in folders or not).
     pub fn new(document: impl Document + 'static, name: &str) -> DocumentStore {
         DocumentStore { document: Box::new(document), name: name.trim_matches('/').to_string() }
     }
 
-    /// The content, `None` when the document is gone or empty.
+    /// The content, `None` when the document is gone or empty. One bigger
+    /// than a file may be is `Data`, once it was read.
     fn content(&self) -> Result<Option<Vec<u8>>, StoreError> {
         match self.document.read() {
-            Ok(bytes) if bytes.len() > MAX_BYTES => Err(StoreError::data(format!("The document holding {} is bigger than a file may be", self.name))),
+            Ok(bytes) if bytes.len() as u64 > MAX_FILE_BYTES => Err(StoreError::data(format!("The document holding {} is bigger than a file may be", self.name))),
             Ok(bytes) => Ok(Some(bytes).filter(|bytes| !bytes.is_empty())),
             Err(e) if e.kind == Kind::NotFound => Ok(None),
             Err(e) => Err(e),
@@ -94,7 +93,11 @@ impl Store for DocumentStore {
     }
 
     fn get(&self, path: &str) -> Result<(Vec<u8>, Revision), StoreError> {
-        let bytes = self.content()?.filter(|_| self.holds(path)).ok_or_else(|| StoreError::not_found(format!("The document holds no {path}")))?;
+        let none = || StoreError::not_found(format!("The document holds no {path}"));
+        if !self.holds(path) {
+            return Err(none());
+        }
+        let bytes = self.content()?.ok_or_else(none)?;
         let revision = Revision::of_content(&bytes);
         Ok((bytes, revision))
     }
@@ -102,10 +105,13 @@ impl Store for DocumentStore {
     /// Replaces the content in place when the condition holds on what the
     /// document holds right before: a write by another program in that
     /// moment is not caught, and a reader in the moment of the replace may
-    /// see part of it.
+    /// see part of it. An empty file is `Unsupported`: it would read as none.
     fn put(&self, path: &str, data: &[u8], when: Precondition) -> Result<Revision, StoreError> {
         if !self.holds(path) {
             return Err(StoreError::unsupported(format!("The document holds only {}, not {path}", self.name)));
+        }
+        if data.is_empty() {
+            return Err(StoreError::unsupported("An empty file in a document can't be told from none."));
         }
         if let Precondition::IfMatch(revision) = &when {
             if !matches!(revision, Revision::Hash(_)) {
@@ -203,6 +209,7 @@ mod tests {
         assert!(store.list("").unwrap().is_empty());
         assert_eq!(store.put("other", b"x", Precondition::None).unwrap_err().kind, Kind::Unsupported);
         assert_eq!(store.put(NAME, b"x", Precondition::IfMatch(Revision::Strong("t".into()))).unwrap_err().kind, Kind::Unsupported);
+        assert_eq!(store.put(NAME, b"", Precondition::None).unwrap_err().kind, Kind::Unsupported);
         assert_eq!(store.delete(NAME, Precondition::None).unwrap_err().kind, Kind::Unsupported);
         assert_eq!(store.revision(NAME).unwrap(), None);
         document.set(None);
@@ -259,5 +266,20 @@ mod tests {
         assert_eq!(document.bytes().unwrap(), b"a\nb\nc\nd");
         document.set(None);
         assert_eq!(sync_file(&store, NAME, &mut state, &app), Ok(Synced::Missing));
+    }
+
+    #[test]
+    fn class_a_merges_a_write_right_after_its_replace_and_stops_on_a_replace_cut_short_twice() {
+        let document = Memory::holding(b"");
+        let store = store(&document);
+        let (app, mut state) = (App::with(b"a"), FileState::default());
+        assert_eq!(sync_file(&store, NAME, &mut state, &app), Ok(Synced::Uploaded));
+        app.save(b"a\nb");
+        *document.after_replace.lock().unwrap() = Some(b"a\nc".to_vec());
+        assert!(matches!(sync_file(&store, NAME, &mut state, &app), Ok(Synced::Merged(_))), "the other write is read and merged, not lost");
+        assert_eq!(document.bytes().unwrap(), b"a\nb\nc");
+        app.save(b"a\nb\nc\nd");
+        *document.cut_short.lock().unwrap() = 2;
+        assert_eq!(sync_file(&store, NAME, &mut state, &app).unwrap_err().kind, Kind::Data);
     }
 }

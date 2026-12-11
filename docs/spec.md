@@ -225,7 +225,8 @@ trait Document: Send + Sync {
 
 - **Reads.** `get(name)` gives the content and its `Hash`; any other path is `NotFound`. A document gone,
   or empty (a document a picker just made), is no file: `NotFound`, and class A's first pass links it by
-  uploading (`IfAbsent`). `list` gives the one file, `revision` nothing (a hash costs a read either way).
+  uploading (`IfAbsent`); an empty file is never written, `Unsupported`. `list` gives the one file in its
+  folder, `revision` nothing (a hash costs a read either way).
   A document bigger than a file may be (§8) is `Data`.
 - **Writes.** `put(name)` reads the content and replaces it only when the condition holds on it; a write to
   another path, and `IfMatch` on a tag, are `Unsupported`. After the replace the store reads the content
@@ -238,8 +239,11 @@ trait Document: Send + Sync {
   but not written is `Forbidden`; a provider out of reach or a passing I/O failure is `Offline`; no space is
   `Full`; anything else `StoreError::other`.
 - **Limits.** The check is a read right before the replace, as on a folder, so another program's write in
-  that moment is not caught, and a reader in the moment of the replace may see part of it. Outside those
-  moments nothing is written over unseen.
+  that moment is not caught, and a reader in the moment of the replace may see part of it. The second
+  replace after a short read-back goes over whatever is there in that moment, as does the first over a
+  write that happens to be the start of what is written. A replace that is `Data` leaves the cut-short
+  content, which the next pass reads as a change in the store (the app's `verify` may refuse it). Outside
+  those moments nothing is written over unseen.
 
 ## 5. Engine
 

@@ -11,9 +11,6 @@ use ureq::config::RedirectAuthHeaders;
 use ureq::tls::TlsConfig;
 use ureq::Agent;
 
-/// The largest file read: a big illustrated book, with room to spare.
-#[cfg(any(feature = "dropbox", feature = "gdrive", feature = "onedrive"))]
-const FILE_LIMIT: u64 = 300 * 1024 * 1024;
 /// The largest answer of an API (a listing page, a token) read (spec §8).
 const API_LIMIT: u64 = crate::classes::MAX_RECORDS_BYTES;
 /// How many times a request that carries a login follows its server on.
@@ -77,10 +74,10 @@ pub fn send(method: &str, url: &str, headers: &[(&str, &str)], body: &[u8]) -> R
     exchange(method, url, headers, body, API_LIMIT)
 }
 
-/// The same for a file's bytes, at most `FILE_LIMIT` of them.
+/// The same for a file's bytes, at most `MAX_FILE_BYTES` of them.
 #[cfg(any(feature = "dropbox", feature = "gdrive", feature = "onedrive"))]
 pub fn send_file(method: &str, url: &str, headers: &[(&str, &str)], body: &[u8]) -> Result<Reply, StoreError> {
-    exchange(method, url, headers, body, FILE_LIMIT)
+    exchange(method, url, headers, body, crate::store::MAX_FILE_BYTES)
 }
 
 /// Sends a request and reads at most `limit` of the answer. A request that

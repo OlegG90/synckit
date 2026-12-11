@@ -1,8 +1,8 @@
 //! SyncKit: synchronisation between one person's devices, as an add-on for an
 //! app (see docs/spec.md). This version gives the stores: a WebDAV server, a
 //! folder, a document the app reaches through its platform, and the clouds
-//! (Dropbox, Google Drive, OneDrive) with their sign-in, behind one interface and one kind of error; the engine; and the
-//! data classes A–D.
+//! (Dropbox, Google Drive, OneDrive) with their sign-in, behind one interface
+//! and one kind of error; the engine; and the data classes A–D.
 
 mod classes;
 mod engine;
