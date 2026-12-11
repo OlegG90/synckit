@@ -121,6 +121,11 @@ pub trait Store: Send + Sync {
     }
 }
 
+/// The largest file read (spec §8), with room to spare for a big file with
+/// pictures in it.
+#[cfg(any(feature = "dropbox", feature = "gdrive", feature = "onedrive", feature = "document"))]
+pub(crate) const MAX_FILE_BYTES: u64 = 300 * 1024 * 1024;
+
 /// The most files a listing may hold (spec §8): a longer one is not an app's
 /// folder, and reading on would only fill the memory.
 pub const MAX_LISTING: usize = 100_000;

@@ -385,7 +385,7 @@ fn replace_and_read_back(hooks: &dyn FileHooks, bytes: &[u8], mark: &str) -> Res
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::fake::{FakeStore, Op};
     use std::cell::{Cell, RefCell};
@@ -396,7 +396,7 @@ mod tests {
     /// An app's file: lines that merge as a sorted union. A file starting
     /// with `bad` is not this dataset's.
     #[derive(Default)]
-    struct App {
+    pub(crate) struct App {
         bytes: RefCell<Vec<u8>>,
         saves: Cell<u32>,
         locked: Cell<bool>,
@@ -417,14 +417,14 @@ mod tests {
     }
 
     impl App {
-        fn with(bytes: &[u8]) -> App {
+        pub(crate) fn with(bytes: &[u8]) -> App {
             let app = App::default();
             app.bytes.replace(bytes.to_vec());
             app
         }
 
         /// The person saves the local file.
-        fn save(&self, bytes: &[u8]) {
+        pub(crate) fn save(&self, bytes: &[u8]) {
             self.bytes.replace(bytes.to_vec());
             self.saves.set(self.saves.get() + 1);
         }

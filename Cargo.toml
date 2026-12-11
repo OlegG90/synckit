@@ -11,11 +11,13 @@ rust-version = "1.85"
 exclude = ["spikes"]
 
 [features]
-default = ["webdav", "folder", "dropbox", "gdrive", "onedrive"]
+default = ["webdav", "folder", "document", "dropbox", "gdrive", "onedrive"]
 # A WebDAV server (a NAS): OpenDAL for reading, SyncKit's own conditional PUT.
 webdav = ["dal", "http", "opendal/services-webdav", "opendal/http-transport-reqwest-rustls-no-provider", "dep:opendal-http-transport-reqwest"]
 # A folder: a local path or a UNC path to a network share. No network code.
 folder = ["dal", "opendal/services-fs"]
+# A document the app reaches through its platform (one file, by reference). No dependency.
+document = []
 # The clouds, each the app's own folder in it, signed in with OAuth.
 dropbox = ["http"]
 gdrive = ["http"]

@@ -1,8 +1,8 @@
 //! SyncKit: synchronisation between one person's devices, as an add-on for an
 //! app (see docs/spec.md). This version gives the stores: a WebDAV server, a
-//! folder, and the clouds (Dropbox, Google Drive, OneDrive) with their
-//! sign-in, behind one interface and one kind of error; the engine; and the
-//! data classes A–D.
+//! folder, a document the app reaches through its platform, and the clouds
+//! (Dropbox, Google Drive, OneDrive) with their sign-in, behind one interface
+//! and one kind of error; the engine; and the data classes A–D.
 
 mod classes;
 mod engine;
@@ -20,6 +20,8 @@ mod fake;
 mod cloud;
 #[cfg(feature = "dal")]
 mod dal;
+#[cfg(feature = "document")]
+mod document;
 #[cfg(feature = "dropbox")]
 mod dropbox;
 #[cfg(feature = "folder")]
@@ -50,6 +52,8 @@ pub use store::{sha256_hex, Caps, MAX_LISTING, Conditional, Entry, Precondition,
 
 #[cfg(any(feature = "dropbox", feature = "gdrive", feature = "onedrive"))]
 pub use cloud::{Cloud, CloudSetup, Login};
+#[cfg(feature = "document")]
+pub use document::{Document, DocumentStore};
 #[cfg(feature = "dropbox")]
 pub use dropbox::Dropbox;
 #[cfg(feature = "folder")]
