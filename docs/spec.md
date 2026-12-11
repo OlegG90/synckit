@@ -42,10 +42,11 @@ app ──(adapter: schema, hooks, status view)──▶ SyncKit
                                                └─ platform      credentials, network, browser, data dir  (§7)
 ```
 
-- **One crate, `synckit`**, with a cargo feature per store: `webdav`, `folder`, `dropbox`, `gdrive`,
-  `onedrive` (all on by default). Without any of them SyncKit is the engine and the data classes alone, with
+- **One crate, `synckit`**, with a cargo feature per store: `webdav`, `folder`, `document`, `dropbox`,
+  `gdrive`, `onedrive` (all on by default). Without any of them SyncKit is the engine and the data classes alone, with
   no network code, and `folder` alone adds none either (no HTTP or TLS crate). The platform document store
-  (Android SAF) is implemented by the app through a trait (§4.6).
+  (Android SAF) reaches its document through a trait the app implements (§4.6); `document` adds no
+  dependency.
 - **Threading.** The engine runs on **its own worker thread**. Stores are synchronous to their callers; the
   ones built on OpenDAL hand each call to SyncKit's private tokio runtime (one worker thread, made on first
   use) and wait for it, so they work the same from a plain thread and from a thread of the app's own runtime.
@@ -121,7 +122,7 @@ per-device files (classes B, C, D) use it. None of SyncKit's stores is `None`; a
 | **Dropbox** | Book Reader's client (ureq), moved as is; OpenDAL `dropbox` later, optional (§10, step 5) | `rev` (from the download's `Dropbox-API-Result`, an upload's answer, `get_metadata`) | `Atomic`: `IfMatch` is `update` mode with that `rev` and strict conflicts, `IfAbsent` `add` mode; a conflict is `Changed`; a delete names `parent_rev` | the app's folder, flat; a `Dropbox-API-Arg` header is ASCII (anything beyond is escaped) |
 | **Google Drive** | Book Reader's client (ureq), moved as is; OpenDAL `gdrive` later, optional | `headRevisionId` (it moves with the content only; `version` moves with metadata and sharing too) | `CheckThenWrite`: `IfMatch` finds the file by name and reads its revision by id right before the update (a search may lag; a read by id does not), so a write by another device in that moment is not caught (as on a folder, §6.1), and Drive keeps the revision it replaced in the file's history; `IfAbsent` creates, then looks again, and if an older file with the name shows, the one just made is deleted and the answer is `Changed` (the oldest wins); a search that does not show the other device's file yet lets both stand, and the oldest wins from then on. A download reads the revision before (with the lookup) and after it, and is made again if it moved | flat, in one of two places the app picks: the hidden app-data folder (`GoogleDrive::new`, scope `drive.appdata`), or a visible folder of the app's own (`GoogleDrive::in_folder`, scope `drive.file`) that other programs can open the files in. Duplicate names: the oldest file wins. The visible folder is found by name anywhere in the Drive (the login sees only what the app made, so a folder the person moved is still the app's) and made at the top by the first write, never by a read; two folders with the name (two devices making it at once) are both searched, and new files go to the oldest (an empty one a device made in that race is deleted). The folders found are kept in memory; a listing, and a lookup that finds nothing, look them up again, so a device that has not listed since another folder appeared may write to the copy of a name it found before until its next listing. Folders inside the app's folder are not files. Shared drives are not searched. A file another program replaced as a new file is not the app's, so the store does not see it |
 | **OneDrive** | Book Reader's client (ureq), moved as is; OpenDAL `onedrive` later, optional | `eTag` (it also moves on metadata changes; a spurious `Changed` costs class A only a read, and `cTag` is not taken by `If-Match`) | `Atomic`: `IfMatch` is `If-Match` on the file found by name, written by its id, so a file deleted meanwhile is never made again (`412`, or a file gone, is `Changed`), `IfAbsent` a create with `conflictBehavior=fail` (`409` is `Changed`). A download reads the item before and after it (the bytes come from a short-lived https address that does not name the revision), and is made again if the `eTag` moved | the app's folder, flat; a new refresh token on every refresh is kept; names with `"*:<>?|` get `_` |
-| **Platform document** (`document`) | the app (§4.6) | `Hash` | `ContentOnly` | Android SAF; one file |
+| **Platform document** (`document`) | `DocumentStore` over the app's `Document` (§4.6) | `Hash` | `ContentOnly`: a read right before the replace; `IfAbsent` holds while the document is gone or empty | one file; see §4.6 |
 
 **The clouds came from Book Reader first.** Its three clients moved into SyncKit behind `Store` unchanged
 (ureq, rustls on ring) and SyncKit's OAuth replaced the app's. Their conditional writes came with PswManager's
@@ -155,7 +156,7 @@ One error type for every store; each kind has one handling in the engine (§5.3)
 |---|---|---|
 | `NotConnected` | no login kept | the store is skipped, not failed |
 | `Offline` | no answer (network, timeout, refused connection) | retry with back-off |
-| `SignIn` | the login was turned down (a revoked token, or one turned down again after a renewal; a wrong password) | stop for that store; status asks to sign in again |
+| `SignIn` | the login was turned down (a revoked token, or one turned down again after a renewal; a wrong password), or a document's access was withdrawn | stop for that store; status asks to sign in again |
 | `Forbidden` | the login was accepted, but may not do this here (a read-only share, a folder the account may not write to; HTTP 403) | retry with back-off; status shows the failure; the store is not stopped and the login is kept |
 | `Changed` | a condition failed: someone else wrote first | start the job again from its decision |
 | `Busy` | the file is in use (a folder replace refused), or a cloud's login kept changing through a few renewals | retry soon: 25 ms steps for up to 1 s, then back-off |
@@ -209,16 +210,36 @@ One error type for every store; each kind has one handling in the engine (§5.3)
 
 ### 4.6 The platform document
 
-An Android app that reaches a file through SAF implements:
+Some platforms give an app a file only by reference, such as a document the person picked (Android SAF):
+it can be read whole and replaced in place, but not renamed over, and nothing can be written beside it.
+Its times and sizes cannot always tell an edit apart, so the content is its revision. The app implements:
 
 ```rust
 trait Document: Send + Sync {
-    fn read(&self) -> Result<Vec<u8>, StoreError>;
+    fn read(&self) -> Result<Vec<u8>, StoreError>;      // NotFound when the document is gone
     fn replace(&self, bytes: &[u8]) -> Result<(), StoreError>;
 }
 ```
 
-SyncKit wraps it as a one-file store with `Hash` revisions.
+`DocumentStore::new(document, name)` wraps it as a store (id `document`) of one file, `name`, for class A:
+
+- **Reads.** `get(name)` gives the content and its `Hash`; any other path is `NotFound`. A document gone,
+  or empty (a document a picker just made), is no file: `NotFound`, and class A's first pass links it by
+  uploading (`IfAbsent`). `list` gives the one file, `revision` nothing (a hash costs a read either way).
+  A document bigger than a file may be (§8) is `Data`.
+- **Writes.** `put(name)` reads the content and replaces it only when the condition holds on it; a write to
+  another path, and `IfMatch` on a tag, are `Unsupported`. After the replace the store reads the content
+  back: a replace a provider cut short (what is there is the start of what was written) is made once more,
+  and is `Data` ("did not read back as written") if it is short again; anything else read back is another
+  program's write, `Changed`, and is not replaced again. `delete` is `Unsupported`: the document is the
+  person's.
+- **Errors** are the app's to pick, without a kind of their own: the document gone is `NotFound` (class A:
+  `Missing`); access withdrawn, so the person must pick it again, is `SignIn`; a document that may be read
+  but not written is `Forbidden`; a provider out of reach or a passing I/O failure is `Offline`; no space is
+  `Full`; anything else `StoreError::other`.
+- **Limits.** The check is a read right before the replace, as on a folder, so another program's write in
+  that moment is not caught, and a reader in the moment of the replace may see part of it. Outside those
+  moments nothing is written over unseen.
 
 ## 5. Engine
 
@@ -388,9 +409,9 @@ For data that is one file with a format-defined merge (KDBX).
   SyncKit remembers is kept per dataset and store in `synckit.json`, after every pass whatever it returned,
   and written only when it changed. A pass starts again from its decision on `Changed`, up to 5 times. A
   refused remote file fails as `Data`. A store without conditional writes (`Conditional::None`) answers
-  `Unsupported` before anything is read. On a folder (`ContentOnly`) and on Google Drive
-  (`CheckThenWrite`) the condition is a check right before the write, so a write by another device in that
-  moment is not caught.
+  `Unsupported` before anything is read. On a folder and a platform document (`ContentOnly`) and on Google
+  Drive (`CheckThenWrite`) the condition is a check right before the write, so a write by another device in
+  that moment is not caught.
 - **What the app shows.** `Deferred` and a refused file (`Data`) are the app's to show: the store's state
   does not tell them (§5.5). Its `run` may return `Ok` for `Deferred`, so the job is not retried.
 
