@@ -18,6 +18,9 @@ const MAX_HOPS: usize = 5;
 const TIMEOUT: Duration = Duration::from_secs(60);
 /// How long to wait for a server to pick up: one that is off says nothing at all.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a request with `Expect: 100-continue` holds its body back for the
+/// server's go-ahead: one that knows no `Expect` gives none.
+const GO_AHEAD_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// What a request brought back.
 #[derive(Debug)]
@@ -60,6 +63,7 @@ fn agent() -> &'static Agent {
             .allow_non_standard_methods(true)
             .timeout_global(Some(TIMEOUT))
             .timeout_connect(Some(CONNECT_TIMEOUT))
+            .timeout_await_100(Some(GO_AHEAD_TIMEOUT))
             .user_agent(concat!("SyncKit/", env!("CARGO_PKG_VERSION")))
             .redirect_auth_headers(RedirectAuthHeaders::SameHost)
             .tls_config(TlsConfig::builder().unversioned_rustls_crypto_provider(Arc::new(ring_provider())).build())

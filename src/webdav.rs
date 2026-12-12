@@ -161,18 +161,23 @@ impl WebDav {
     /// is sent once the server says it wants it (`Expect: 100-continue`), or
     /// says nothing for a second: one that refuses a `PUT` by its headers may
     /// close without reading the file, and sending into that breaks the
-    /// connection before its answer is read.
+    /// connection before its answer is read. The connection is for this file
+    /// alone: ureq sees an answer given instead of the go-ahead only once the
+    /// server has closed.
     fn put_once(&self, path: &str, data: &[u8], condition: &Option<(&'static str, String)>) -> Result<Result<Revision, http::Reply>, StoreError> {
         let mut headers = vec![("Content-Type", "application/octet-stream")];
         if let Some((name, value)) = condition {
             headers.push((name, value.as_str()));
         }
-        let mut reply = match data.is_empty() {
-            true => self.send("PUT", path, &headers, data)?,
-            false => self.send("PUT", path, &[headers.as_slice(), &[("Expect", "100-continue")]].concat(), data)?,
-        };
+        let plain = headers.len();
+        // An empty file has nothing to hold back.
+        if !data.is_empty() {
+            headers.extend([("Expect", "100-continue"), ("Connection", "close")]);
+        }
+        let mut reply = self.send("PUT", path, &headers, data)?;
         // Expectation Failed: a server that takes no `Expect` gets the file without.
         if reply.status == 417 {
+            headers.truncate(plain);
             reply = self.send("PUT", path, &headers, data)?;
         }
         if !(200..300).contains(&reply.status) {
@@ -430,16 +435,19 @@ mod tests {
     }
 
     /// A server on a free local port that answers a `PUT` with `status` from
-    /// its headers alone and closes, as servers do with a file they refuse.
-    fn refusing_unread(status: u16) -> String {
+    /// its headers alone, and then closes: at once, or only if it was asked to.
+    fn refusing_unread(status: u16, at_once: bool) -> String {
         use std::io::{BufRead, BufReader, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = format!("http://{}/sync", listener.local_addr().unwrap());
         std::thread::spawn(move || {
+            let mut kept = Vec::new();
             for stream in listener.incoming().flatten() {
-                let headers = BufReader::new(&stream).lines().map_while(Result::ok).take_while(|line| !line.is_empty());
-                headers.for_each(drop);
-                let _ = write!(&stream, "HTTP/1.1 {status} No\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                let headers: Vec<String> = BufReader::new(&stream).lines().map_while(Result::ok).take_while(|line| !line.is_empty()).collect();
+                let _ = write!(&stream, "HTTP/1.1 {status} No\r\nContent-Length: 0\r\n\r\n");
+                if !at_once && !headers.iter().any(|line| line.eq_ignore_ascii_case("connection: close")) {
+                    kept.push(stream);
+                }
             }
         });
         address
@@ -450,9 +458,12 @@ mod tests {
         // Larger than the sockets' buffers: the file can't all be on its way
         // before the server closes.
         let file = vec![0; 16 << 20];
-        let changed = store(&refusing_unread(412)).put("db.kdbx", &file, Precondition::IfMatch(Revision::Strong("\"1\"".into())));
-        assert_eq!(changed.unwrap_err().kind, Kind::Changed);
-        assert_eq!(store(&refusing_unread(401)).put("db.kdbx", &file, Precondition::None).unwrap_err().kind, Kind::SignIn);
+        for at_once in [true, false] {
+            let changed = store(&refusing_unread(412, at_once)).put("db.kdbx", &file, Precondition::IfMatch(Revision::Strong("\"1\"".into())));
+            assert_eq!(changed.unwrap_err().kind, Kind::Changed);
+            let turned_down = store(&refusing_unread(401, at_once)).put("db.kdbx", &file, Precondition::None);
+            assert_eq!(turned_down.unwrap_err().kind, Kind::SignIn);
+        }
     }
 
     #[test]
@@ -462,6 +473,27 @@ mod tests {
             format!("HTTP/1.1 {status} X\r\nETag: \"1\"\r\nContent-Length: 0\r\n\r\n")
         });
         assert_eq!(store(&format!("{server}/sync")).put("a.json", b"a", Precondition::None), Ok(Revision::Strong("\"1\"".into())));
+    }
+
+    #[test]
+    fn a_server_that_ignores_the_expectation_gets_the_file_after_a_wait() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}/sync", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(&stream);
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap() > 2 {
+                line.clear();
+            }
+            let mut file = [0; 4];
+            reader.read_exact(&mut file).unwrap();
+            write!(&stream, "HTTP/1.1 201 Created\r\nETag: \"1\"\r\nContent-Length: 0\r\n\r\n").unwrap();
+            file
+        });
+        assert_eq!(store(&address).put("a.json", b"file", Precondition::None), Ok(Revision::Strong("\"1\"".into())));
+        assert_eq!(&server.join().unwrap(), b"file");
     }
 
     #[test]
