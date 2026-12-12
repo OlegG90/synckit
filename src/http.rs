@@ -13,7 +13,7 @@ use ureq::Agent;
 
 /// The largest answer of an API (a listing page, a token) read (spec §8).
 const API_LIMIT: u64 = crate::classes::MAX_RECORDS_BYTES;
-/// How many times a request that carries a login follows its server on.
+/// How many times a request bound to its server follows it on.
 const MAX_HOPS: usize = 5;
 const TIMEOUT: Duration = Duration::from_secs(60);
 /// How long to wait for a server to pick up: one that is off says nothing at all.
@@ -85,13 +85,16 @@ pub fn send_file(method: &str, url: &str, headers: &[(&str, &str)], body: &[u8])
 }
 
 /// Sends a request and reads at most `limit` of the answer. A request that
-/// carries a login follows its server on only to the same origin (scheme,
-/// host and port), checked before it is sent again, so the login never goes
-/// to another server or over plain http; one without (a cloud's short-lived
-/// download address) may follow anywhere.
+/// carries a login, or is more than a `GET`, follows its server on only to the
+/// same origin (scheme, host and port), checked before it is sent again, so
+/// the login and what is sent never go to another server or over plain http; a
+/// `GET` without (a cloud's short-lived download address) may follow anywhere.
+/// A redirect that asks for a `GET` in place of another request is a failure:
+/// the answer to that `GET` would say nothing of whether the request was done.
 fn exchange(method: &str, url: &str, headers: &[(&str, &str)], body: &[u8], limit: u64) -> Result<Reply, StoreError> {
     let carries_login = headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("authorization"));
-    let (mut method, mut url, mut body) = (method, url.to_string(), body);
+    let bound = carries_login || method != "GET";
+    let mut url = url.to_string();
     for _ in 0..=MAX_HOPS {
         let mut request = ureq::http::Request::builder().method(method).uri(url.as_str());
         for (name, value) in headers {
@@ -99,22 +102,22 @@ fn exchange(method: &str, url: &str, headers: &[(&str, &str)], body: &[u8], limi
         }
         let request = request.body(body).map_err(|e| StoreError::unsupported(format!("{method} {}: {e}", host_of(&url))))?;
         let failed = |e: ureq::Error| failure(&e, &url);
-        let mut response = if carries_login {
+        let mut response = if bound {
             agent().run(agent().configure_request(request).max_redirects(0).max_redirects_will_error(false).build()).map_err(failed)?
         } else {
             agent().run(request).map_err(failed)?
         };
         let header = |name: &str| response.headers().get(name).and_then(|v| v.to_str().ok()).map(str::to_string);
         let status = response.status().as_u16();
-        if carries_login && (300..400).contains(&status) {
+        if bound && (300..400).contains(&status) {
             if let Some(next) = header("location").and_then(|to| url::Url::parse(&url).ok()?.join(&to).ok()) {
                 if origin_of(next.as_str()) != origin_of(&url) {
                     return Err(StoreError::other(format!("{} sent the request on to another server", host_of(&url))));
                 }
-                // 307 and 308 repeat the request; the others fetch the answer.
-                if !matches!(status, 307 | 308) {
-                    method = "GET";
-                    body = &[];
+                // Only 307 and 308 repeat the request as it is.
+                if method != "GET" && !matches!(status, 307 | 308) {
+                    let message = format!("{} answered the {method} with a redirect ({status}), so it does not count as done: the address may have changed", host_of(&url));
+                    return Err(StoreError::new(Kind::Http { status }, message));
                 }
                 url = next.to_string();
                 continue;

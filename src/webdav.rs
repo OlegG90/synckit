@@ -355,7 +355,12 @@ mod tests {
     }
 
     fn store(address: &str) -> WebDav {
-        WebDav::new(&WebDavConfig { address: address.into(), user: String::new(), password: Secret::new("") }).unwrap()
+        store_as(address, "")
+    }
+
+    /// A store with a login, or without one if `user` is empty.
+    fn store_as(address: &str, user: &str) -> WebDav {
+        WebDav::new(&WebDavConfig { address: address.into(), user: user.into(), password: Secret::new("pw") }).unwrap()
     }
 
     #[test]
@@ -460,6 +465,56 @@ mod tests {
         assert_eq!(changed.unwrap_err().kind, Kind::Changed);
         let turned_down = store(&refusing_unread(401)).put("db.kdbx", &file, Precondition::None);
         assert_eq!(turned_down.unwrap_err().kind, Kind::SignIn);
+    }
+
+    /// A server on a free local port that answers everything under `/sync` with
+    /// `status` and `location`, and any other address with a success; a file
+    /// sent there has to be whole.
+    fn redirecting(status: u16, location: &str) -> String {
+        let location = location.to_string();
+        let server = crate::http::tests::serve_requests(move |line, body| {
+            if line.contains(" /sync") {
+                format!("HTTP/1.1 {status} X\r\nLocation: {location}\r\nContent-Length: 0\r\n\r\n")
+            } else if line.starts_with("PUT") && body != b"file" {
+                "HTTP/1.1 400 No\r\nContent-Length: 0\r\n\r\n".into()
+            } else {
+                "HTTP/1.1 200 OK\r\nETag: \"2\"\r\nContent-Length: 0\r\n\r\n".into()
+            }
+        });
+        format!("{server}/sync")
+    }
+
+    #[test]
+    fn a_redirected_write_is_never_taken_as_done() {
+        let tag = || Precondition::IfMatch(Revision::Strong("\"1\"".into()));
+        for user in ["", "me"] {
+            for status in [301, 302, 303] {
+                let store = store_as(&redirecting(status, "/moved"), user);
+                let put = store.put("a.json", b"file", Precondition::None).unwrap_err();
+                assert_eq!(put.kind, Kind::Http { status }, "{user:?}");
+                assert!(put.message.contains("redirect"), "{}", put.message);
+                assert_eq!(store.put("a.json", b"", tag()).unwrap_err().kind, Kind::Http { status }, "{user:?}");
+                assert_eq!(store.delete("a.json", tag()).unwrap_err().kind, Kind::Http { status }, "{user:?}");
+            }
+            for status in [301, 302, 303, 307, 308] {
+                let store = store_as(&redirecting(status, &redirecting(status, "/").replace("/sync", "/moved")), user);
+                let put = store.put("a.json", b"file", Precondition::None).unwrap_err();
+                assert!(put.message.contains("another server"), "{status} {user:?}: {}", put.message);
+                assert!(store.delete("a.json", tag()).is_err(), "{status} {user:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_write_is_repeated_where_its_server_asks_for_that() {
+        for user in ["", "me"] {
+            for status in [307, 308] {
+                let store = store_as(&redirecting(status, "/moved"), user);
+                let written = Revision::Strong("\"2\"".into());
+                assert_eq!(store.put("a.json", b"file", Precondition::None), Ok(written.clone()), "{status} {user:?}");
+                assert_eq!(store.delete("a.json", Precondition::IfMatch(written)), Ok(()), "{status} {user:?}");
+            }
+        }
     }
 
     #[test]
