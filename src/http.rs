@@ -18,6 +18,9 @@ const MAX_HOPS: usize = 5;
 const TIMEOUT: Duration = Duration::from_secs(60);
 /// How long to wait for a server to pick up: one that is off says nothing at all.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a request with `Expect: 100-continue` holds its body back for the
+/// server's go-ahead: one that knows no `Expect` gives none.
+const GO_AHEAD_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// What a request brought back.
 #[derive(Debug)]
@@ -60,6 +63,7 @@ fn agent() -> &'static Agent {
             .allow_non_standard_methods(true)
             .timeout_global(Some(TIMEOUT))
             .timeout_connect(Some(CONNECT_TIMEOUT))
+            .timeout_await_100(Some(GO_AHEAD_TIMEOUT))
             .user_agent(concat!("SyncKit/", env!("CARGO_PKG_VERSION")))
             .redirect_auth_headers(RedirectAuthHeaders::SameHost)
             .tls_config(TlsConfig::builder().unversioned_rustls_crypto_provider(Arc::new(ring_provider())).build())
@@ -296,9 +300,15 @@ pub(crate) mod tests {
                     header.clear();
                 }
                 let length = headers.iter().find(|(name, _)| name == "content-length").and_then(|(_, value)| value.parse().ok()).unwrap_or(0);
+                if headers.iter().any(|(name, _)| name == "expect") {
+                    let _ = (&stream).write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
+                }
                 let mut body = vec![0; length];
                 let _ = reader.read_exact(&mut body);
-                let _ = (&stream).write_all(answer(&line, &headers, &body).as_bytes());
+                // One answer a connection, and the client is told: it would
+                // send its next request into the closed one otherwise.
+                let answer = answer(&line, &headers, &body).replacen("\r\n", "\r\nConnection: close\r\n", 1);
+                let _ = (&stream).write_all(answer.as_bytes());
             }
         });
         address

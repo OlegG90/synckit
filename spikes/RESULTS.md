@@ -41,6 +41,10 @@ itself**. Nothing found blocks it; three things have to be done around it: the T
   (`tailscale cert` for the `ts.net` name, or Let's Encrypt on the NAS), or SyncKit pinning the NAS
   certificate's fingerprint for that store. Until then a NAS over plain http sends the Basic login in the
   clear — acceptable inside the home network or Tailscale only.
+- **`Expect: 100-continue` (12.12.2026, http, SyncKit's own `PUT` in `src/webdav.rs`'s tests):** taken. A
+  small `PUT` ends in about 0.1 s, so the 1 s wait for the go-ahead never runs out. With a 16 MiB file every
+  refusal is heard: a missing folder (`409`), a file already there and an old revision (`412`, in under
+  0.1 s), a wrong password (`401`, after 2 s).
 - The spike's folders on the NAS were removed afterwards.
 
 ## A folder over UNC (`\\nas\share\test`, SMB to the NAS) and on local NTFS

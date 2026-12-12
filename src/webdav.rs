@@ -157,13 +157,27 @@ impl WebDav {
         run(async move { op.create_dir(&dir).await.map_err(WebDav::error("create folder")) })
     }
 
-    /// One `PUT`: the revision it made, or the answer that refused it.
+    /// One `PUT`: the revision it made, or the answer that refused it. The file
+    /// waits for the server's go-ahead: one that refuses by the headers may
+    /// close without reading it, and sending into that loses the answer. The
+    /// connection is closed after it, as ureq takes a refusal given instead of
+    /// the go-ahead only then.
     fn put_once(&self, path: &str, data: &[u8], condition: &Option<(&'static str, String)>) -> Result<Result<Revision, http::Reply>, StoreError> {
         let mut headers = vec![("Content-Type", "application/octet-stream")];
         if let Some((name, value)) = condition {
             headers.push((name, value.as_str()));
         }
-        let reply = self.send("PUT", path, &headers, data)?;
+        let plain = headers.len();
+        // An empty file has nothing to hold back.
+        if !data.is_empty() {
+            headers.extend([("Expect", "100-continue"), ("Connection", "close")]);
+        }
+        let mut reply = self.send("PUT", path, &headers, data)?;
+        // Expectation Failed: a server that takes no `Expect` gets the file without.
+        if reply.status == 417 {
+            headers.truncate(plain);
+            reply = self.send("PUT", path, &headers, data)?;
+        }
         if !(200..300).contains(&reply.status) {
             return Ok(Err(reply));
         }
@@ -399,7 +413,7 @@ mod tests {
 
     /// A server on a free local port that answers every request with `status`.
     fn refusing(status: u16) -> String {
-        let server = crate::http::tests::serve(move |_| format!("HTTP/1.1 {status} No\r\nContent-Length: 2\r\nConnection: close\r\n\r\nno"));
+        let server = crate::http::tests::serve(move |_| format!("HTTP/1.1 {status} No\r\nContent-Length: 2\r\n\r\nno"));
         format!("{server}/sync")
     }
 
@@ -416,6 +430,136 @@ mod tests {
         assert_eq!(put.kind, Kind::Forbidden);
         assert!(put.message.contains("may not do this here"), "{}", put.message);
         assert_eq!(forbidden.delete("a.json", Precondition::None).unwrap_err().kind, Kind::Forbidden);
+    }
+
+    /// A server on a free local port that answers a `PUT` with `status` from
+    /// its headers alone, and closes only if it was asked to.
+    fn refusing_unread(status: u16) -> String {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}/sync", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let mut kept = Vec::new();
+            for stream in listener.incoming().flatten() {
+                let headers: Vec<String> = BufReader::new(&stream).lines().map_while(Result::ok).take_while(|line| !line.is_empty()).collect();
+                let _ = write!(&stream, "HTTP/1.1 {status} No\r\nContent-Length: 0\r\n\r\n");
+                if !headers.iter().any(|line| line.eq_ignore_ascii_case("connection: close")) {
+                    kept.push(stream);
+                }
+            }
+        });
+        address
+    }
+
+    #[test]
+    fn a_refusal_that_leaves_the_file_unread_is_still_heard() {
+        // Larger than the sockets' buffers: the file can't all be on its way
+        // before the server closes.
+        let file = vec![0; 16 << 20];
+        let changed = store(&refusing_unread(412)).put("db.kdbx", &file, Precondition::IfMatch(Revision::Strong("\"1\"".into())));
+        assert_eq!(changed.unwrap_err().kind, Kind::Changed);
+        let turned_down = store(&refusing_unread(401)).put("db.kdbx", &file, Precondition::None);
+        assert_eq!(turned_down.unwrap_err().kind, Kind::SignIn);
+    }
+
+    #[test]
+    fn a_server_that_takes_no_expectation_gets_the_file_without() {
+        let server = crate::http::tests::serve_requests_with_headers(|_, headers, body| {
+            let status = if headers.iter().any(|(name, _)| name == "expect") { 417 } else if body == b"a" { 201 } else { 400 };
+            format!("HTTP/1.1 {status} X\r\nETag: \"1\"\r\nContent-Length: 0\r\n\r\n")
+        });
+        assert_eq!(store(&format!("{server}/sync")).put("a.json", b"a", Precondition::None), Ok(Revision::Strong("\"1\"".into())));
+    }
+
+    #[test]
+    fn a_server_that_ignores_the_expectation_gets_the_file_after_a_wait() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}/sync", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(&stream);
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap() > 2 {
+                line.clear();
+            }
+            let mut file = [0; 4];
+            reader.read_exact(&mut file).unwrap();
+            write!(&stream, "HTTP/1.1 201 Created\r\nETag: \"1\"\r\nContent-Length: 0\r\n\r\n").unwrap();
+            file
+        });
+        assert_eq!(store(&address).put("a.json", b"file", Precondition::None), Ok(Revision::Strong("\"1\"".into())));
+        assert_eq!(&server.join().unwrap(), b"file");
+    }
+
+    /// Removes the check's folder from the server, also when the check fails.
+    struct Cleanup(WebDav, String);
+
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            match self.0.delete(&self.1, Precondition::None) {
+                Ok(()) => println!("removed {}", self.1),
+                Err(e) => println!("{} is left on the server: {e:?}", self.1),
+            }
+        }
+    }
+
+    /// Writes as an app does, with the refusals a server gives to them, in a
+    /// `synckit-spike-<millis>` folder it makes under `address` and removes.
+    fn check_writes(address: &str, user: &str, password: &str) {
+        let open = |address: &str, password: &str| WebDav::new(&WebDavConfig { address: address.into(), user: user.into(), password: Secret::new(password) }).unwrap();
+        let millis = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis();
+        let name = format!("synckit-spike-{millis}");
+        let folder = format!("{}/{name}", address.trim_end_matches('/'));
+        let store = open(&folder, password);
+        let _cleanup = Cleanup(open(address, password), format!("{name}/"));
+        let timed = |what: &str, put: &dyn Fn() -> Result<Revision, StoreError>| {
+            let start = std::time::Instant::now();
+            let done = put();
+            println!("{what}: {:?} in {} ms", done.as_ref().map_err(|e| e.kind), start.elapsed().as_millis());
+            done
+        };
+        let file = vec![7; 16 << 20];
+        let longer = vec![8; file.len() + 1];
+
+        let refused = store.put_once("large/db.bin", &file, &None).unwrap().unwrap_err();
+        println!("a large file into a missing folder is answered {}", refused.status);
+        timed("a small file, its folder made", &|| store.put("a.json", b"{}", Precondition::None)).unwrap();
+        timed("a small file again", &|| store.put("a.json", b"{ }", Precondition::None)).unwrap();
+        let first = timed("a large file, its folder made", &|| store.put("large/db.bin", &file, Precondition::IfAbsent)).unwrap();
+        assert!(store.get("large/db.bin").unwrap().0 == file, "the file is whole");
+        let there = timed("a large file over one that is there", &|| store.put("large/db.bin", &longer, Precondition::IfAbsent));
+        assert_eq!(there.unwrap_err().kind, Kind::Changed);
+        timed("a large file against its revision", &|| store.put("large/db.bin", &longer, Precondition::IfMatch(first.clone()))).unwrap();
+        let stale = timed("a large file against an old revision", &|| store.put("large/db.bin", &file, Precondition::IfMatch(first.clone())));
+        assert_eq!(stale.unwrap_err().kind, Kind::Changed);
+        assert!(store.get("large/db.bin").unwrap().0 == longer, "a refused write leaves the file");
+        // One wrong login only: a server may block an address after a few.
+        if !user.is_empty() {
+            let wrong = open(&folder, "synckit-wrong-password");
+            let turned_down = timed("a large file with a wrong password", &|| wrong.put("large/db.bin", &file, Precondition::None));
+            assert_eq!(turned_down.unwrap_err().kind, Kind::SignIn);
+        }
+    }
+
+    #[test]
+    fn writes_and_their_refusals_on_a_local_server() {
+        let (dir, address) = serve();
+        std::fs::create_dir(dir.path().join("sync")).unwrap();
+        check_writes(&address, "", "");
+        assert_eq!(std::fs::read_dir(dir.path().join("sync")).unwrap().count(), 0, "its folder is removed");
+    }
+
+    /// The same on a real server: a folder that is there in `SYNCKIT_DAV_URL`,
+    /// the login in `SYNCKIT_DAV_USER` and `SYNCKIT_DAV_PASS`. Skipped without.
+    #[test]
+    fn writes_and_their_refusals_on_a_real_server() {
+        let var = |name: &str| std::env::var(name).unwrap_or_default();
+        let address = var("SYNCKIT_DAV_URL");
+        if address.is_empty() {
+            return println!("skipped: SYNCKIT_DAV_URL is not set");
+        }
+        check_writes(&address, &var("SYNCKIT_DAV_USER"), &var("SYNCKIT_DAV_PASS"));
     }
 
     #[test]
