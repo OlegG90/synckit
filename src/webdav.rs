@@ -1,6 +1,7 @@
-//! A WebDAV server as a store (spec §4.2, §4.5): OpenDAL reads, lists and
-//! deletes; SyncKit sends the conditional `PUT` itself, as OpenDAL's webdav
-//! service refuses conditional writes while the server enforces them.
+//! A WebDAV server as a store (spec §4.2, §4.5): OpenDAL reads and lists;
+//! SyncKit sends the `PUT` and the `DELETE` itself, as OpenDAL's webdav service
+//! refuses conditional writes while the server enforces them, and takes a
+//! redirected delete for one done.
 //!
 //! Apache hands out a weak ETag for a file under a second old, and `If-Match`
 //! compares strongly, so a weak tag is never written against as it is: the
@@ -268,22 +269,18 @@ impl Store for WebDav {
     }
 
     fn delete(&self, path: &str, when: Precondition) -> Result<(), StoreError> {
-        match when {
-            Precondition::None => {
-                let op = self.op.clone();
-                let path = path.to_string();
-                run(async move { op.delete(&path).await.map_err(WebDav::error("delete")) })
-            }
-            Precondition::IfAbsent => Err(StoreError::unsupported("A delete can't wait for a file to be absent.")),
-            Precondition::IfMatch(revision) => {
-                let tag = self.strong_tag(path, &revision)?;
-                let reply = self.send("DELETE", path, &[("If-Match", &tag)], &[])?;
-                if (200..300).contains(&reply.status) {
-                    Ok(())
-                } else {
-                    Err(http::from_reply("WebDAV delete", &reply))
-                }
-            }
+        if when == Precondition::IfAbsent {
+            return Err(StoreError::unsupported("A delete can't wait for a file to be absent."));
+        }
+        let condition = self.condition(path, &when)?;
+        let headers: Vec<(&str, &str)> = condition.iter().map(|(name, value)| (*name, value.as_str())).collect();
+        let reply = self.send("DELETE", path, &headers, &[])?;
+        match reply.status {
+            // Gone already.
+            404 if when == Precondition::None => Ok(()),
+            // Multi-Status (207) names what could not be deleted.
+            200..=206 | 208..=299 => Ok(()),
+            _ => Err(http::from_reply("WebDAV delete", &reply)),
         }
     }
 
@@ -355,7 +352,12 @@ mod tests {
     }
 
     fn store(address: &str) -> WebDav {
-        WebDav::new(&WebDavConfig { address: address.into(), user: String::new(), password: Secret::new("") }).unwrap()
+        store_as(address, "")
+    }
+
+    /// A store with a login, or without one if `user` is empty.
+    fn store_as(address: &str, user: &str) -> WebDav {
+        WebDav::new(&WebDavConfig { address: address.into(), user: user.into(), password: Secret::new("pw") }).unwrap()
     }
 
     #[test]
@@ -433,7 +435,8 @@ mod tests {
     }
 
     /// A server on a free local port that answers a `PUT` with `status` from
-    /// its headers alone, and closes only if it was asked to.
+    /// its headers alone (and a `Location`, for a redirect), and closes only if
+    /// it was asked to.
     fn refusing_unread(status: u16) -> String {
         use std::io::{BufRead, BufReader, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -442,7 +445,7 @@ mod tests {
             let mut kept = Vec::new();
             for stream in listener.incoming().flatten() {
                 let headers: Vec<String> = BufReader::new(&stream).lines().map_while(Result::ok).take_while(|line| !line.is_empty()).collect();
-                let _ = write!(&stream, "HTTP/1.1 {status} No\r\nContent-Length: 0\r\n\r\n");
+                let _ = write!(&stream, "HTTP/1.1 {status} No\r\nLocation: /moved\r\nContent-Length: 0\r\n\r\n");
                 if !headers.iter().any(|line| line.eq_ignore_ascii_case("connection: close")) {
                     kept.push(stream);
                 }
@@ -460,6 +463,87 @@ mod tests {
         assert_eq!(changed.unwrap_err().kind, Kind::Changed);
         let turned_down = store(&refusing_unread(401)).put("db.kdbx", &file, Precondition::None);
         assert_eq!(turned_down.unwrap_err().kind, Kind::SignIn);
+        let sent_on = store(&refusing_unread(302)).put("db.kdbx", &file, Precondition::None);
+        assert_eq!(sent_on.unwrap_err().kind, Kind::Http { status: 302 });
+    }
+
+    /// A server on a free local port that answers everything under `/sync` with
+    /// `status` and `location`, and any other address with a success; a file
+    /// sent there has to be whole.
+    fn redirecting(status: u16, location: &str) -> String {
+        let location = location.to_string();
+        let server = crate::http::tests::serve_requests(move |line, body| {
+            if line.contains(" /sync") {
+                format!("HTTP/1.1 {status} X\r\nLocation: {location}\r\nContent-Length: 0\r\n\r\n")
+            } else if line.starts_with("PUT") && body != b"file" {
+                "HTTP/1.1 400 No\r\nContent-Length: 0\r\n\r\n".into()
+            } else {
+                "HTTP/1.1 200 OK\r\nETag: \"2\"\r\nContent-Length: 0\r\n\r\n".into()
+            }
+        });
+        format!("{server}/sync")
+    }
+
+    #[test]
+    fn a_redirected_write_is_never_taken_as_done() {
+        let tag = || Precondition::IfMatch(Revision::Strong("\"1\"".into()));
+        let elsewhere = crate::http::tests::serve(|_| "HTTP/1.1 200 OK\r\nETag: \"2\"\r\nContent-Length: 0\r\n\r\n".into());
+        for user in ["", "me"] {
+            for status in [301, 302, 303] {
+                let store = store_as(&redirecting(status, "/moved"), user);
+                let put = store.put("a.json", b"file", Precondition::None).unwrap_err();
+                assert_eq!(put.kind, Kind::Http { status }, "{user:?}");
+                assert!(put.message.contains("redirect"), "{}", put.message);
+                assert_eq!(store.put("a.json", b"", tag()).unwrap_err().kind, Kind::Http { status }, "{user:?}");
+                assert_eq!(store.delete("a.json", tag()).unwrap_err().kind, Kind::Http { status }, "{user:?}");
+            }
+            for status in [301, 302, 303, 307, 308] {
+                let store = store_as(&redirecting(status, &elsewhere), user);
+                for refused in [store.put("a.json", b"file", Precondition::None).map(drop), store.delete("a.json", tag())] {
+                    let message = refused.unwrap_err().message;
+                    assert!(message.ends_with(&format!("another server, {elsewhere}")), "{status} {user:?}: {message}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_delete_redirected_to_nothing_is_never_taken_as_done() {
+        for user in ["", "me"] {
+            for status in [301, 302, 303] {
+                let server = crate::http::tests::serve(move |line| match line.contains(" /sync") {
+                    true => format!("HTTP/1.1 {status} X\r\nLocation: /gone\r\nContent-Length: 0\r\n\r\n"),
+                    false => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".into(),
+                });
+                let deleted = store_as(&format!("{server}/sync"), user).delete("a.json", Precondition::None);
+                assert_eq!(deleted.map_err(|e| e.kind), Err(Kind::Http { status }), "{user:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_delete_is_done_when_the_file_is_gone() {
+        for status in [200, 204, 404] {
+            assert_eq!(store(&refusing(status)).delete("a.json", Precondition::None), Ok(()), "{status}");
+        }
+        for (status, kind) in [(207, Kind::Http { status: 207 }), (401, Kind::SignIn), (403, Kind::Forbidden), (423, Kind::Busy)] {
+            let store = store(&refusing(status));
+            assert_eq!(store.delete("a.json", Precondition::None).unwrap_err().kind, kind);
+            let when = Precondition::IfMatch(Revision::Strong("\"1\"".into()));
+            assert_eq!(store.delete("a.json", when).unwrap_err().kind, kind);
+        }
+    }
+
+    #[test]
+    fn a_write_is_repeated_where_its_server_asks_for_that() {
+        for user in ["", "me"] {
+            for status in [307, 308] {
+                let store = store_as(&redirecting(status, "/moved"), user);
+                let written = Revision::Strong("\"2\"".into());
+                assert_eq!(store.put("a.json", b"file", Precondition::None), Ok(written.clone()), "{status} {user:?}");
+                assert_eq!(store.delete("a.json", Precondition::IfMatch(written)), Ok(()), "{status} {user:?}");
+            }
+        }
     }
 
     #[test]
