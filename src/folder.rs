@@ -9,7 +9,8 @@
 //!
 //! The folder may be one of the person's own, so the store leaves nothing of
 //! its own in it: it never creates the folder (OpenDAL's own write would),
-//! and every write removes the temporary folder it made.
+//! and every write removes the temporary folder it made. Only a write cut
+//! short (the app ended, the share went away) leaves one behind.
 
 use crate::dal;
 use crate::error::{Kind, StoreError};
@@ -24,11 +25,14 @@ use std::time::{Duration, Instant};
 /// What the name of a write's temporary folder begins with, inside the folder.
 /// Each write has its own: one that was shared could be tidied away by another
 /// device between being made and being written into.
-const TEMP_DIR: &str = ".synckit-tmp";
+const TEMP_PREFIX: &str = ".synckit-tmp";
 /// A replace refused because the file is in use is tried again this often…
 const BUSY_STEP: Duration = Duration::from_millis(25);
 /// …for this long, before it counts as `Busy`.
 const BUSY_FOR: Duration = Duration::from_secs(1);
+/// How many times a write tries to remove its temporary folder, `BUSY_STEP`
+/// apart: a virus scanner may have the file in it open for a moment.
+const TIDY_TRIES: u32 = 10;
 
 /// A folder of files.
 pub struct Folder {
@@ -111,7 +115,7 @@ fn write(root: &Path, path: &str, data: &[u8], absent: bool) -> Result<(), Store
     if absent && target.exists() {
         return Err(there_already());
     }
-    let temp_dir = root.join(format!("{TEMP_DIR}-{:016x}", rand::random::<u64>()));
+    let temp_dir = root.join(format!("{TEMP_PREFIX}-{:016x}", rand::random::<u64>()));
     std::fs::create_dir(&temp_dir).map_err(failed("write"))?;
     let temp = temp_dir.join("file");
     let written = std::fs::File::create_new(&temp).and_then(|mut file| {
@@ -128,12 +132,20 @@ fn write(root: &Path, path: &str, data: &[u8], absent: bool) -> Result<(), Store
             _ => io_error(e, path, "put in place"),
         })
     });
-    // A rename took the file; a link or a failure left it.
-    if absent || placed.is_err() {
-        let _ = std::fs::remove_file(&temp);
-    }
-    let _ = std::fs::remove_dir(&temp_dir);
+    remove_temporary(&temp_dir);
     placed
+}
+
+/// Removes a write's temporary folder with what is left in it: a rename took
+/// the file, a link or a failure left it.
+fn remove_temporary(temp_dir: &Path) {
+    for _ in 1..TIDY_TRIES {
+        match std::fs::remove_dir_all(temp_dir) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => std::thread::sleep(BUSY_STEP),
+            _ => return,
+        }
+    }
+    let _ = std::fs::remove_dir_all(temp_dir);
 }
 
 /// Links the written `temp` in at `target` only while nothing is there
@@ -336,7 +348,7 @@ mod tests {
     /// The temporary folders in a folder.
     fn temporary(root: &Path) -> Vec<String> {
         let names = std::fs::read_dir(root).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned());
-        names.filter(|name| name.starts_with(TEMP_DIR)).collect()
+        names.filter(|name| name.starts_with(TEMP_PREFIX)).collect()
     }
 
     #[test]
@@ -349,7 +361,7 @@ mod tests {
         assert_eq!(write(dir.path(), "a.json", b"b", true).unwrap_err().kind, Kind::Changed);
         assert!(write(dir.path(), "sub", b"a folder is there", false).is_err());
         assert!(temporary(dir.path()).is_empty(), "a write removes its own, refused or not");
-        let other = dir.path().join(".synckit-tmp-other");
+        let other = dir.path().join(format!("{TEMP_PREFIX}-other"));
         std::fs::create_dir(&other).unwrap();
         std::fs::write(other.join("file"), b"half").unwrap();
         store.put("a.json", b"a2", Precondition::None).unwrap();
@@ -365,13 +377,46 @@ mod tests {
                 let root = dir.path();
                 devices.spawn(move || {
                     for n in 0..25u8 {
-                        // One try each, with none of the store's waiting for a busy file.
-                        write(root, &format!("{device}-{n}.json"), &[device, n], n % 2 == 0).unwrap();
+                        // Without the store's tries: only a scanner that has the file
+                        // open, which refuses the rename, is waited for.
+                        let file = format!("{device}-{n}.json");
+                        while let Err(e) = write(root, &file, &[device, n], n % 2 == 0) {
+                            assert!(e.kind == Kind::Busy && e.message.contains("put in place"), "{e:?}");
+                            std::thread::sleep(BUSY_STEP);
+                        }
                     }
                 });
             }
         });
         assert!(temporary(dir.path()).is_empty());
         assert_eq!(Folder::new(dir.path()).unwrap().list("").unwrap().len(), 100);
+    }
+
+    /// Windows refuses to replace or remove a file opened without sharing that.
+    #[test]
+    #[cfg(windows)]
+    fn a_file_another_program_has_open_is_waited_for() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let hold = |path: &Path| {
+            let held = std::fs::File::options().read(true).share_mode(3).open(path).unwrap();
+            std::thread::spawn(move || {
+                std::thread::sleep(BUSY_STEP * 3);
+                drop(held);
+            })
+        };
+        let (dir, store) = folder();
+        store.put("a.json", b"a", Precondition::None).unwrap();
+        let program = hold(&dir.path().join("a.json"));
+        store.put("a.json", b"b", Precondition::None).unwrap();
+        assert_eq!(store.get("a.json").unwrap().0, b"b");
+        program.join().unwrap();
+
+        let left = dir.path().join(format!("{TEMP_PREFIX}-left"));
+        std::fs::create_dir(&left).unwrap();
+        std::fs::write(left.join("file"), b"half").unwrap();
+        let scanner = hold(&left.join("file"));
+        remove_temporary(&left);
+        assert!(!left.exists(), "removed once the scanner is done");
+        scanner.join().unwrap();
     }
 }
