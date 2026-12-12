@@ -7,7 +7,7 @@ updates its row in the same PR that does it here, or in a follow-up PR right aft
 | App | Repository | Tag | Features | Adoption step (spec §10) |
 |---|---|---|---|---|
 | Book Reader | [OlegG90/book-reader](https://github.com/OlegG90/book-reader) | v0.6.0 | `webdav`, `folder`, `dropbox`, `gdrive`, `onedrive` (behind the app's own `sync` feature) | 2 — done |
-| PswManager | [OlegG90/pswmanager](https://github.com/OlegG90/pswmanager) | v0.5.1 | `folder`, `webdav`, `dropbox`, `gdrive`, `onedrive` (`default-features = false`) | 3 — done; 4 (its clouds) — done |
+| PswManager | [OlegG90/pswmanager](https://github.com/OlegG90/pswmanager) | v0.6.0 | `folder`, `webdav`, `document`, `dropbox`, `gdrive`, `onedrive` (`default-features = false`) | 3 — done; 4 (its clouds) — done |
 
 ## Book Reader
 
@@ -40,6 +40,9 @@ updates its row in the same PR that does it here, or in a follow-up PR right aft
   scope `drive.file`) and `OneDrive::new`, built from `CloudSetup` with `Redirect::Loopback`; their store
   ids are `dropbox`, `gdrive` and `onedrive`. It also lists a cloud's files with `Store::list` to offer
   the databases there.
+- **Through SyncKit (Android's documents):** a database linked with a document picked through the system's
+  document picker syncs the same way, as class A, through `DocumentStore::new` over the app's `Document`
+  (`crates/core/src/documents.rs` there); its store id is `document`.
 - **Sign-in:** the app signs in with its own OAuth; SyncKit's `Login` only renews the access token from
   the refresh token it reads through `Platform::credential_get` / `credential_set` / `credential_delete`,
   under the app's existing credential keys. `Kind::SignIn` and `Kind::NotConnected` become the app's
@@ -60,8 +63,7 @@ updates its row in the same PR that does it here, or in a follow-up PR right aft
 - **API it relies on:** `Engine::sync_file` / `link_file` / `forget_file` / `sync_now`, `FileHooks`,
   `Link`, `Verdict`, `Store::revision` / `get` / `put` / `list`, `Store`, `StoreError` and `Kind`
   (`Kind::Forbidden`, `Kind::SignIn`, `Kind::NotConnected`), `Precondition`, `Revision`; `Platform`,
-  `Network`, `Secret`; the stores `WebDav`, `Folder`, `Dropbox`, `GoogleDrive` (`in_folder`), `OneDrive`,
-  through `CloudSetup` and `Redirect` (`Login` renews the token).
-- **Still its own:** Android's documents (the system's document picker).
+  `Network`, `Secret`; `Document`; the stores `WebDav`, `Folder`, `DocumentStore`, `Dropbox`, `GoogleDrive`
+  (`in_folder`), `OneDrive`, the clouds through `CloudSetup` and `Redirect` (`Login` renews the token).
 - **What SyncKit must not assume:** that every change fans out to every store (one store per database),
   or that the app can always read its data (a locked database answers `Defer`).
