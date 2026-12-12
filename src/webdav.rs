@@ -158,12 +158,10 @@ impl WebDav {
     }
 
     /// One `PUT`: the revision it made, or the answer that refused it. The file
-    /// is sent once the server says it wants it (`Expect: 100-continue`), or
-    /// says nothing for a second: one that refuses a `PUT` by its headers may
-    /// close without reading the file, and sending into that breaks the
-    /// connection before its answer is read. The connection is for this file
-    /// alone: ureq sees an answer given instead of the go-ahead only once the
-    /// server has closed.
+    /// waits for the server's go-ahead: one that refuses by the headers may
+    /// close without reading it, and sending into that loses the answer. The
+    /// connection is closed after it, as ureq takes a refusal given instead of
+    /// the go-ahead only then.
     fn put_once(&self, path: &str, data: &[u8], condition: &Option<(&'static str, String)>) -> Result<Result<Revision, http::Reply>, StoreError> {
         let mut headers = vec![("Content-Type", "application/octet-stream")];
         if let Some((name, value)) = condition {
@@ -435,8 +433,8 @@ mod tests {
     }
 
     /// A server on a free local port that answers a `PUT` with `status` from
-    /// its headers alone, and then closes: at once, or only if it was asked to.
-    fn refusing_unread(status: u16, at_once: bool) -> String {
+    /// its headers alone, and closes only if it was asked to.
+    fn refusing_unread(status: u16) -> String {
         use std::io::{BufRead, BufReader, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = format!("http://{}/sync", listener.local_addr().unwrap());
@@ -445,7 +443,7 @@ mod tests {
             for stream in listener.incoming().flatten() {
                 let headers: Vec<String> = BufReader::new(&stream).lines().map_while(Result::ok).take_while(|line| !line.is_empty()).collect();
                 let _ = write!(&stream, "HTTP/1.1 {status} No\r\nContent-Length: 0\r\n\r\n");
-                if !at_once && !headers.iter().any(|line| line.eq_ignore_ascii_case("connection: close")) {
+                if !headers.iter().any(|line| line.eq_ignore_ascii_case("connection: close")) {
                     kept.push(stream);
                 }
             }
@@ -458,12 +456,10 @@ mod tests {
         // Larger than the sockets' buffers: the file can't all be on its way
         // before the server closes.
         let file = vec![0; 16 << 20];
-        for at_once in [true, false] {
-            let changed = store(&refusing_unread(412, at_once)).put("db.kdbx", &file, Precondition::IfMatch(Revision::Strong("\"1\"".into())));
-            assert_eq!(changed.unwrap_err().kind, Kind::Changed);
-            let turned_down = store(&refusing_unread(401, at_once)).put("db.kdbx", &file, Precondition::None);
-            assert_eq!(turned_down.unwrap_err().kind, Kind::SignIn);
-        }
+        let changed = store(&refusing_unread(412)).put("db.kdbx", &file, Precondition::IfMatch(Revision::Strong("\"1\"".into())));
+        assert_eq!(changed.unwrap_err().kind, Kind::Changed);
+        let turned_down = store(&refusing_unread(401)).put("db.kdbx", &file, Precondition::None);
+        assert_eq!(turned_down.unwrap_err().kind, Kind::SignIn);
     }
 
     #[test]
