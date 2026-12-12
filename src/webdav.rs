@@ -1,6 +1,7 @@
-//! A WebDAV server as a store (spec §4.2, §4.5): OpenDAL reads, lists and
-//! deletes; SyncKit sends the conditional `PUT` itself, as OpenDAL's webdav
-//! service refuses conditional writes while the server enforces them.
+//! A WebDAV server as a store (spec §4.2, §4.5): OpenDAL reads and lists;
+//! SyncKit sends the `PUT` and the `DELETE` itself, as OpenDAL's webdav service
+//! refuses conditional writes while the server enforces them, and takes a
+//! redirected delete for one done.
 //!
 //! Apache hands out a weak ETag for a file under a second old, and `If-Match`
 //! compares strongly, so a weak tag is never written against as it is: the
@@ -268,22 +269,18 @@ impl Store for WebDav {
     }
 
     fn delete(&self, path: &str, when: Precondition) -> Result<(), StoreError> {
-        match when {
-            Precondition::None => {
-                let op = self.op.clone();
-                let path = path.to_string();
-                run(async move { op.delete(&path).await.map_err(WebDav::error("delete")) })
-            }
-            Precondition::IfAbsent => Err(StoreError::unsupported("A delete can't wait for a file to be absent.")),
-            Precondition::IfMatch(revision) => {
-                let tag = self.strong_tag(path, &revision)?;
-                let reply = self.send("DELETE", path, &[("If-Match", &tag)], &[])?;
-                if (200..300).contains(&reply.status) {
-                    Ok(())
-                } else {
-                    Err(http::from_reply("WebDAV delete", &reply))
-                }
-            }
+        if when == Precondition::IfAbsent {
+            return Err(StoreError::unsupported("A delete can't wait for a file to be absent."));
+        }
+        let condition = self.condition(path, &when)?;
+        let headers: Vec<(&str, &str)> = condition.iter().map(|(name, value)| (*name, value.as_str())).collect();
+        let reply = self.send("DELETE", path, &headers, &[])?;
+        match reply.status {
+            // Gone already.
+            404 if when == Precondition::None => Ok(()),
+            // Multi-Status (207) names what could not be deleted.
+            200..=206 | 208..=299 => Ok(()),
+            _ => Err(http::from_reply("WebDAV delete", &reply)),
         }
     }
 
@@ -507,6 +504,33 @@ mod tests {
                     assert!(message.ends_with(&format!("another server, {elsewhere}")), "{status} {user:?}: {message}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_delete_redirected_to_nothing_is_never_taken_as_done() {
+        for user in ["", "me"] {
+            for status in [301, 302, 303] {
+                let server = crate::http::tests::serve(move |line| match line.contains(" /sync") {
+                    true => format!("HTTP/1.1 {status} X\r\nLocation: /gone\r\nContent-Length: 0\r\n\r\n"),
+                    false => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".into(),
+                });
+                let deleted = store_as(&format!("{server}/sync"), user).delete("a.json", Precondition::None);
+                assert_eq!(deleted.map_err(|e| e.kind), Err(Kind::Http { status }), "{user:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_delete_is_done_when_the_file_is_gone() {
+        for status in [200, 204, 404] {
+            assert_eq!(store(&refusing(status)).delete("a.json", Precondition::None), Ok(()), "{status}");
+        }
+        for (status, kind) in [(207, Kind::Http { status: 207 }), (401, Kind::SignIn), (403, Kind::Forbidden), (423, Kind::Busy)] {
+            let store = store(&refusing(status));
+            assert_eq!(store.delete("a.json", Precondition::None).unwrap_err().kind, kind);
+            let when = Precondition::IfMatch(Revision::Strong("\"1\"".into()));
+            assert_eq!(store.delete("a.json", when).unwrap_err().kind, kind);
         }
     }
 
