@@ -42,7 +42,8 @@ itself**. Nothing found blocks it; three things have to be done around it: the T
   certificate's fingerprint for that store. Until then a NAS over plain http sends the Basic login in the
   clear — acceptable inside the home network or Tailscale only.
 - **`Expect: 100-continue` (12.12.2026, http, SyncKit's own `PUT` in `src/webdav.rs`'s tests):** taken. A
-  small `PUT` ends in about 0.1 s, so the 1 s wait for the go-ahead never runs out. With a 16 MiB file every
+  small `PUT` ended in 0.1 s in one run and in 1.07 s in another, so the 1 s wait for the go-ahead may run
+  out now and then; the file is written all the same. With a 16 MiB file every
   refusal is heard: a missing folder (`409`), a file already there and an old revision (`412`, in under
   0.1 s), a wrong password (`401`, after 2 s).
 - The spike's folders on the NAS were removed afterwards.
@@ -58,6 +59,12 @@ itself**. Nothing found blocks it; three things have to be done around it: the T
   os error 5): on SMB every one of the 10 replaces was refused at least once and succeeded on retry
   (25 ms back-off); on local NTFS it did not happen in this run. The engine has to treat
   `PermissionDenied` on replace as "busy, retry", not as a permission problem.
+- **A temporary folder shared by the devices is lost now and then (12.12.2026, SMB and NTFS):** another
+  device that tidies it away between its making and the opening of a file in it makes that open fail (os
+  error 3, on NTFS rarely 5). With the folder removed every 1 ms, 4–9 of 100 writes over SMB lost it at
+  least once. So each write has a temporary folder of its own.
+- **A handle on the file to be replaced** refuses the rename with os error 5: over SMB even when it was
+  opened with every kind of sharing, on NTFS only without `FILE_SHARE_DELETE`.
 - The spike folder was removed afterwards, on both.
 
 ## Builds and size
