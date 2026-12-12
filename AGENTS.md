@@ -14,7 +14,7 @@ the spec relies on, with results in [spikes/RESULTS.md](spikes/RESULTS.md).
 
 | Path | What |
 |---|---|
-| `docs/spec.md` | The specification (behaviour, interfaces, adoption steps, open questions) |
+| `docs/spec.md` | The specification (behaviour, interfaces, open questions) |
 | `.github/ISSUE_TEMPLATE/feature-request.md` | The form a request for new functionality comes in |
 | `src/store.rs`, `error.rs` | The `Store` interface and its one error type |
 | `src/webdav.rs`, `folder.rs`, `dal.rs` | WebDAV and a folder, over OpenDAL |
