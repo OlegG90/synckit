@@ -4,8 +4,8 @@ version = "0.0.0"
 edition = "2024"
 publish = false
 
-# How much OpenDAL (WebDAV + fs over reqwest) adds to a binary that already has what the apps have:
-# ureq with rustls on ring, and tokio (Tauri brings it). Built with the apps' release profile.
+# How much OpenDAL (WebDAV + fs over reqwest) adds to a binary that already has an app's usual parts:
+# ureq with rustls on ring, and tokio (Tauri brings it). Built with a size-minded release profile.
 [features]
 default = []
 opendal = ["dep:opendal", "dep:opendal-http-transport-reqwest"]

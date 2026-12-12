@@ -45,7 +45,7 @@ itself**. Nothing found blocks it; three things have to be done around it: the T
 
 ## A folder over UNC (`\\nas\share\test`, SMB to the NAS) and on local NTFS
 
-- No ETag: a folder's revision has to be the content hash (as PswManager already does for a LAN file).
+- No ETag: a folder's revision has to be the content hash.
 - `write_with_if_not_exists` **is** supported (`ConditionNotMatch` on an existing file) — enough to create
   without overwriting; `if_match` is `Unsupported`.
 - Atomic replace (`atomic_write_dir`, temp file + rename): 10 rewrites of 16 MiB under a reader that
@@ -58,17 +58,17 @@ itself**. Nothing found blocks it; three things have to be done around it: the T
 
 ## Builds and size
 
-- **TLS:** OpenDAL's default features use rustls on **aws-lc-rs** (a C build needing cmake/clang). The apps
-  use rustls on **ring**, so SyncKit takes `http-transport-reqwest-rustls-no-provider`, installs ring
+- **TLS:** OpenDAL's default features use rustls on **aws-lc-rs** (a C build needing cmake/clang). SyncKit
+  uses rustls on **ring**, so it takes `http-transport-reqwest-rustls-no-provider`, installs ring
   (`rustls::crypto::ring::default_provider().install_default()`) and the transport
   (`opendal_http_transport_reqwest::install_default()`, because that feature does not install it).
-  On Windows ARM64 ring needs LLVM's clang, as in Book Reader (`.cargo/config.toml`).
+  On Windows ARM64 ring needs LLVM's clang (`.cargo/config.toml`).
 - **Windows ARM64 and x64:** build. **Android:** OpenDAL with webdav + fs passes
-  `cargo check --target aarch64-linux-android`; ring itself needs the NDK's clang, as in both apps, so the
-  full Android build is a CI matter, same as today.
-- **Size** (apps' release profile: `lto`, `opt-level = "s"`, `strip`): a binary with ureq + rustls/ring +
+  `cargo check --target aarch64-linux-android`; ring itself needs the NDK's clang, so the full
+  Android build is a CI matter.
+- **Size** (release profile: `lto`, `opt-level = "s"`, `strip`): a binary with ureq + rustls/ring +
   tokio grows from 1.17 MB to 2.41 MB on ARM64 and from 1.35 MB to 2.64 MB on x64 — **about +1.2–1.3 MB**.
-- **Dependencies:** 32 → 122 crates. The new stack is **reqwest + hyper** next to the apps' ureq; tokio is
+- **Dependencies:** 32 → 122 crates. The new stack is **reqwest + hyper** next to ureq; tokio is
   already there through Tauri. Duplicates are minor (`getrandom` 0.2/0.4, `windows-sys` 0.52/0.61).
 - OpenDAL's HTTP transport is a public trait (`HttpTransport`). A transport over ureq would drop reqwest
   and most of the size; worth it only if the +1.2 MB or the second HTTP stack becomes a problem.
@@ -76,6 +76,6 @@ itself**. Nothing found blocks it; three things have to be done around it: the T
 ## What the spike does not answer
 
 - The NAS over Tailscale, and https with a real or pinned certificate.
-- Dropbox / Google Drive / OneDrive through OpenDAL (conditional writes, OAuth) — step 5 of the plan (spec §10); the clouds first move into SyncKit as
-  Book Reader's own clients.
+- Dropbox / Google Drive / OneDrive through OpenDAL (conditional writes, OAuth) — an optional step (spec §4.2);
+  the clouds use SyncKit's own clients.
 - SMB from Android — no SMB service in OpenDAL 0.59.5.

@@ -23,7 +23,7 @@ const SETTLE_TRIES: u32 = 3;
 /// What a WebDAV store is set up with.
 #[derive(Debug, Clone)]
 pub struct WebDavConfig {
-    /// The folder on the server, as a URL: `http://nas:5000/Sync/Books`.
+    /// The folder on the server, as a URL: `http://nas:5000/Sync/App`.
     pub address: String,
     pub user: String,
     pub password: Secret,

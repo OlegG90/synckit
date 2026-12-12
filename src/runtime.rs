@@ -14,8 +14,8 @@ use tokio::runtime::Runtime;
 fn runtime() -> &'static Runtime {
     static RUNTIME: OnceLock<Runtime> = OnceLock::new();
     RUNTIME.get_or_init(|| {
-        // OpenDAL's HTTP transport leaves its TLS provider to the caller: ring,
-        // the apps' TLS. An app that installed a provider already keeps its own.
+        // OpenDAL's HTTP transport leaves its TLS provider to the caller:
+        // ring. An app that installed a provider already keeps its own.
         #[cfg(feature = "webdav")]
         {
             let _ = crate::http::ring_provider().install_default();

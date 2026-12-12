@@ -40,9 +40,9 @@ impl Reply {
     }
 }
 
-/// rustls on ring, the apps' TLS, for every HTTP client SyncKit makes.
-// ring's provider is deprecated for lacking post-quantum key exchange; the
-// apps' TLS is ring, so SyncKit keeps to it until they move together.
+/// rustls on ring, for every HTTP client SyncKit makes.
+// ring's provider is deprecated for lacking post-quantum key exchange;
+// SyncKit stays on it, as aws-lc-rs would add a C build with cmake.
 #[allow(deprecated)]
 pub fn ring_provider() -> rustls::crypto::CryptoProvider {
     rustls::crypto::ring::default_provider()
