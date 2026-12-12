@@ -1,7 +1,7 @@
 #[tokio::main]
 async fn main() {
     let url = std::env::args().nth(1).unwrap_or_else(|| "https://example.com".into());
-    // What the apps already do: a request with ureq.
+    // What an app already does: a request with ureq.
     let body = ureq::get(&url).call().map(|r| r.status().as_u16());
     println!("ureq: {body:?}");
     #[cfg(feature = "opendal")]

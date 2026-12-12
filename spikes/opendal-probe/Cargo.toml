@@ -6,7 +6,7 @@ publish = false
 
 [dependencies]
 # Default features pull reqwest with rustls on aws-lc-rs (a C build that needs cmake/clang);
-# the apps use rustls on ring, so take the transport without a provider and install ring.
+# SyncKit uses rustls on ring, so take the transport without a provider and install ring.
 opendal = { version = "0.59.5", default-features = false, features = [
     "services-webdav", "services-fs", "executors-tokio", "auto-register-services",
     "http-transport-reqwest-rustls-no-provider",

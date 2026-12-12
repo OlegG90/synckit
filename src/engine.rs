@@ -4,7 +4,7 @@
 //! failure with a growing wait, holds files on a metered network, and keeps a
 //! state per store for the app to show. What a job does is the app's: the
 //! engine knows datasets, stores and actions by name only, so a store that is
-//! not a file store (Book Reader's KOSync) takes part like any other.
+//! not a file store (the app's own transport) takes part like any other.
 
 use crate::error::{Kind, StoreError};
 use crate::file::{self, FileHooks, FileState, Link, Synced};
@@ -53,14 +53,14 @@ pub enum Action {
 pub struct Job {
     pub dataset: String,
     pub action: Action,
-    /// The element the job is about (a book), or none for the whole dataset.
+    /// The element the job is about, or none for the whole dataset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
     /// The store, or none for work across the stores (a download takes the
     /// first store that has the blob).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub store: Option<String>,
-    /// What the job carries for the app's handler (a position).
+    /// What the job carries for the app's handler (the value to push).
     #[serde(default, skip_serializing_if = "Value::is_null")]
     pub payload: Value,
 }

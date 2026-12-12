@@ -298,7 +298,7 @@ fn drop_files<R>(store: &dyn Store, files: &[&(String, Vec<R>)]) -> Result<(), S
     Ok(())
 }
 
-/// Forgets devices in a registers dataset, when the reader asks (spec §6.6):
+/// Forgets devices in a registers dataset, when the person asks (spec §6.6):
 /// the records only they held that win move into this device's own file, then
 /// their files go, so the merge stays the same. Returns the records that moved:
 /// the app writes its own file whole, so it keeps them too.
@@ -320,7 +320,7 @@ pub fn forget_registers(store: &dyn Store, layout: &Layout, device: &str, format
     })
 }
 
-/// Forgets devices in a set, when the reader asks (spec §6.6): the records
+/// Forgets devices in a set, when the person asks (spec §6.6): the records
 /// only they held that win move into this device's own file, then their
 /// files go, so the set stays the same.
 pub fn forget_members(store: &dyn Store, layout: &Layout, device: &str, format: &dyn Format<Member>, gone: &[String]) -> Result<(), StoreError> {
@@ -649,7 +649,7 @@ mod matrix {
 
     #[test]
     fn a_clock_ahead_wins_whatever_the_order_of_the_saves() {
-        // Accepted for one person (spec §6.2, §11): the device's own clock decides.
+        // Accepted for one person (spec §6.2, §10): the device's own clock decides.
         let store = FakeStore::new();
         let layout = Layout::of("positions");
         write_own(&store, &layout, "tablet", &Json, &[register("a", 5_000, "tablet")]).unwrap();

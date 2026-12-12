@@ -8,7 +8,7 @@ use crate::secret::Secret;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Network {
     Offline,
-    /// A network that may cost (mobile data): book files wait.
+    /// A network that may cost (mobile data): files wait.
     Metered,
     Unmetered,
 }

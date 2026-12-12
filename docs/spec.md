@@ -1,8 +1,7 @@
 # SyncKit — Specification
 
-Status: **draft 1**, 29.11.2026, kept current with the code since. Adoption steps 0–4 are done (§10);
-what is still undecided is in §11. `spikes/` holds the probes the draft relied on (results in
-`spikes/RESULTS.md`).
+Status: **draft 1**, 29.11.2026, kept current with the code since. What is still undecided is in
+§10. `spikes/` holds the probes the draft relied on (results in `spikes/RESULTS.md`).
 
 SyncKit is a Rust library that gives a Tauri app (Windows and Android) synchronisation between one person's
 devices **as an add-on**. The app declares what its data looks like; SyncKit brings the stores, sign-in, a
@@ -10,12 +9,12 @@ background engine, the merge rules for common kinds of data, and the status the 
 
 ## 1. Principles
 
-1. **The app is complete without SyncKit.** A reader reads, a password manager opens, edits and saves,
-   with SyncKit compiled out. SyncKit only adds synchronisation; it never takes over, replaces or wraps a
-   main function or the app's own data.
+1. **The app is complete without SyncKit.** Every main function works with SyncKit compiled out.
+   SyncKit only adds synchronisation; it never takes over, replaces or wraps a main function or the app's
+   own data.
 2. **SyncKit knows the shape of the data, not what the app does.** An app declares its datasets and their
-   *class* (§6); the class decides the layout in the store and the merge. What the data *means* — a
-   KeePass merge, which removals to show — stays in the app.
+   *class* (§6); the class decides the layout in the store and the merge. What the data *means* — the
+   merge of a file format, which removals to show — stays in the app.
 3. **Local first.** Local saving never waits for SyncKit. Sync runs in the background and converges later.
 4. **States, not questions.** SyncKit reports states; it never asks. A question is the app's, and only
    inside an action the person started (linking an existing file, a large first download).
@@ -30,8 +29,7 @@ background engine, the merge rules for common kinds of data, and the status the 
 work that catches up; Windows x64 / ARM64 and Android (arm64).
 
 **Out:** several people over the same data, sharing; concurrent text editing (CRDT documents); trees with
-moves (a vault — that is SyncServer's); encryption of its own (an app that needs it encrypts before handing
-bytes over, as KDBX already is); iOS.
+moves; encryption of its own (an app that needs it encrypts before handing bytes over); iOS.
 
 ## 3. Architecture
 
@@ -57,8 +55,8 @@ app ──(adapter: schema, hooks, status view)──▶ SyncKit
   transfer; HTTP: 60 s; any call: 30 min at most), so a round always ends.
 - **The app depends on SyncKit through adapter modules.** Its stores (and their network code) come in behind
   the app's own `sync` cargo feature; building the app without `sync` must compile, pass the app's tests and
-  run every main function (§7.4). An app whose own transport needs the engine anyway (Book Reader's KOSync)
-  links the engine in every build.
+  run every main function (§7.4). An app whose own transport needs the engine anyway links the
+  engine in every build.
 - **State of its own.** SyncKit keeps its outbox, revisions, device id and last results in
   `synckit.json` in a folder the app names (§5.6). The app's data never lives there.
 
@@ -68,7 +66,7 @@ app ──(adapter: schema, hooks, status view)──▶ SyncKit
 
 Apps choose SyncKit's stores by id and configuration. The trait is public so an app can put its own
 reach to a store behind it (the platform document, §4.6; an app that adds its own login to SyncKit's
-stores, as Book Reader does while its adapter keeps the access token):
+stores):
 
 ```rust
 trait Store: Send + Sync {
@@ -120,14 +118,12 @@ per-device files (classes B, C, D) use it. None of SyncKit's stores is `None`; a
 |---|---|---|---|---|
 | **WebDAV** (`webdav`) | OpenDAL `webdav` for list / get / delete / stat; **SyncKit's own `PUT`** for writes | ETag | `Atomic` via `If-Match` / `If-None-Match: *`; `412` → `Changed` | OpenDAL's webdav refuses conditional writes (`Unsupported`); the server enforces them. Apache gives a **weak** ETag for a file under a second old: a weak tag is never kept as the revision to write against — SyncKit stats the file again once it has settled (≥ 1.5 s), and a `412` against a tag it could not strengthen is checked by content before it counts as `Changed` |
 | **Folder** (`folder`) | OpenDAL `fs` for list / get / delete; **SyncKit's own write** (a temp file in `.synckit-tmp` + rename) | `Hash` | `ContentOnly`; `IfAbsent` native: the file goes in by a hard link, which refuses a name already there; a filesystem without hard links gets a check right before the rename, which a file another device makes in between still loses to | A UNC path (`\\nas\share\…`) is SMB done by Windows. A replace refused because another program has the file open (`PermissionDenied`, os error 5) is `Busy`, not a permission problem. The folder may be the person's own, so the store never creates it (a missing folder is `Offline` on every call, not an empty one) and removes its temporary folder after a write once it is empty; a write whose temporary folder another device removed meanwhile is tried again as `Busy`. OpenDAL's own write would make missing folders, the root too, so the folder's writes are SyncKit's |
-| **Dropbox** | Book Reader's client (ureq), moved as is; OpenDAL `dropbox` later, optional (§10, step 5) | `rev` (from the download's `Dropbox-API-Result`, an upload's answer, `get_metadata`) | `Atomic`: `IfMatch` is `update` mode with that `rev` and strict conflicts, `IfAbsent` `add` mode; a conflict is `Changed`; a delete names `parent_rev` | the app's folder, flat; a `Dropbox-API-Arg` header is ASCII (anything beyond is escaped) |
-| **Google Drive** | Book Reader's client (ureq), moved as is; OpenDAL `gdrive` later, optional | `headRevisionId` (it moves with the content only; `version` moves with metadata and sharing too) | `CheckThenWrite`: `IfMatch` finds the file by name and reads its revision by id right before the update (a search may lag; a read by id does not), so a write by another device in that moment is not caught (as on a folder, §6.1), and Drive keeps the revision it replaced in the file's history; `IfAbsent` creates, then looks again, and if an older file with the name shows, the one just made is deleted and the answer is `Changed` (the oldest wins); a search that does not show the other device's file yet lets both stand, and the oldest wins from then on. A download reads the revision before (with the lookup) and after it, and is made again if it moved | flat, in one of two places the app picks: the hidden app-data folder (`GoogleDrive::new`, scope `drive.appdata`), or a visible folder of the app's own (`GoogleDrive::in_folder`, scope `drive.file`) that other programs can open the files in. Duplicate names: the oldest file wins. The visible folder is found by name anywhere in the Drive (the login sees only what the app made, so a folder the person moved is still the app's) and made at the top by the first write, never by a read; two folders with the name (two devices making it at once) are both searched, and new files go to the oldest (an empty one a device made in that race is deleted). The folders found are kept in memory; a listing, and a lookup that finds nothing, look them up again, so a device that has not listed since another folder appeared may write to the copy of a name it found before until its next listing. Folders inside the app's folder are not files. Shared drives are not searched. A file another program replaced as a new file is not the app's, so the store does not see it |
-| **OneDrive** | Book Reader's client (ureq), moved as is; OpenDAL `onedrive` later, optional | `eTag` (it also moves on metadata changes; a spurious `Changed` costs class A only a read, and `cTag` is not taken by `If-Match`) | `Atomic`: `IfMatch` is `If-Match` on the file found by name, written by its id, so a file deleted meanwhile is never made again (`412`, or a file gone, is `Changed`), `IfAbsent` a create with `conflictBehavior=fail` (`409` is `Changed`). A download reads the item before and after it (the bytes come from a short-lived https address that does not name the revision), and is made again if the `eTag` moved | the app's folder, flat; a new refresh token on every refresh is kept; names with `"*:<>?|` get `_` |
+| **Dropbox** | SyncKit's own client (ureq); OpenDAL `dropbox` later, optional | `rev` (from the download's `Dropbox-API-Result`, an upload's answer, `get_metadata`) | `Atomic`: `IfMatch` is `update` mode with that `rev` and strict conflicts, `IfAbsent` `add` mode; a conflict is `Changed`; a delete names `parent_rev` | the app's folder, flat; a `Dropbox-API-Arg` header is ASCII (anything beyond is escaped) |
+| **Google Drive** | SyncKit's own client (ureq); OpenDAL `gdrive` later, optional | `headRevisionId` (it moves with the content only; `version` moves with metadata and sharing too) | `CheckThenWrite`: `IfMatch` finds the file by name and reads its revision by id right before the update (a search may lag; a read by id does not), so a write by another device in that moment is not caught (as on a folder, §6.1), and Drive keeps the revision it replaced in the file's history; `IfAbsent` creates, then looks again, and if an older file with the name shows, the one just made is deleted and the answer is `Changed` (the oldest wins); a search that does not show the other device's file yet lets both stand, and the oldest wins from then on. A download reads the revision before (with the lookup) and after it, and is made again if it moved | flat, in one of two places the app picks: the hidden app-data folder (`GoogleDrive::new`, scope `drive.appdata`), or a visible folder of the app's own (`GoogleDrive::in_folder`, scope `drive.file`) that other programs can open the files in. Duplicate names: the oldest file wins. The visible folder is found by name anywhere in the Drive (the login sees only what the app made, so a folder the person moved is still the app's) and made at the top by the first write, never by a read; two folders with the name (two devices making it at once) are both searched, and new files go to the oldest (an empty one a device made in that race is deleted). The folders found are kept in memory; a listing, and a lookup that finds nothing, look them up again, so a device that has not listed since another folder appeared may write to the copy of a name it found before until its next listing. Folders inside the app's folder are not files. Shared drives are not searched. A file another program replaced as a new file is not the app's, so the store does not see it |
+| **OneDrive** | SyncKit's own client (ureq); OpenDAL `onedrive` later, optional | `eTag` (it also moves on metadata changes; a spurious `Changed` costs class A only a read, and `cTag` is not taken by `If-Match`) | `Atomic`: `IfMatch` is `If-Match` on the file found by name, written by its id, so a file deleted meanwhile is never made again (`412`, or a file gone, is `Changed`), `IfAbsent` a create with `conflictBehavior=fail` (`409` is `Changed`). A download reads the item before and after it (the bytes come from a short-lived https address that does not name the revision), and is made again if the `eTag` moved | the app's folder, flat; a new refresh token on every refresh is kept; names with `"*:<>?|` get `_` |
 | **Platform document** (`document`) | `DocumentStore` over the app's `Document` (§4.6) | `Hash` | `ContentOnly`: a read right before the replace; `IfAbsent` holds while the document is gone or empty | one file; see §4.6 |
 
-**The clouds came from Book Reader first.** Its three clients moved into SyncKit behind `Store` unchanged
-(ureq, rustls on ring) and SyncKit's OAuth replaced the app's. Their conditional writes came with PswManager's
-clouds (§10, step 4); settling the two apps' clients left these rules:
+**The clouds' clients** are SyncKit's own (ureq, rustls on ring) and follow the same rules:
 
 - **Files by name**, in the app's folder. An app that kept a cloud file by its id maps it to its name once
   when it moves to SyncKit. A file renamed in the cloud is then a missing one (`NotFound`; for class A,
@@ -144,7 +140,8 @@ clouds (§10, step 4); settling the two apps' clients left these rules:
 - **Names:** a Drive search quotes `\` and `'`; OneDrive's refused characters become `_`; Dropbox's
   arguments are sent as ASCII JSON.
 
-Rebuilding the clouds on OpenDAL is a separate, optional step.
+Rebuilding the clouds on OpenDAL is a separate, optional step, taken only for a reason (a fix OpenDAL already
+has, less code), with its conditional writes confirmed per cloud first.
 
 SMB from Android is not supported (no SMB service in OpenDAL 0.59): the phone reaches the same NAS folder
 through WebDAV.
@@ -201,12 +198,12 @@ One error type for every store; each kind has one handling in the engine (§5.3)
 - **Plain `http://`** is allowed only to private addresses, single-label names, `.local` / `.lan` and
   Tailscale (`100.64.0.0/10`, `*.ts.net`); anything else is refused for `http`. Basic auth over `http`
   sends the password in the clear, so the setup says so once.
-- **TLS:** rustls with the **ring** provider, the same as the apps (SyncKit installs it for OpenDAL's HTTP
+- **TLS:** rustls with the **ring** provider (SyncKit installs it for OpenDAL's HTTP
   transport on start, as `opendal-http-transport-reqwest` with `rustls-no-provider` requires, and gives it to
   its own client, ureq, which would otherwise fall back to aws-lc-rs). A NAS with a
   self-signed certificate (QNAP's default) is refused by normal validation; the store may instead **pin the
   certificate's SHA-256 fingerprint**, shown to the person once when the store is set up (not implemented
-  yet, §11). A real certificate (`tailscale cert`, Let's Encrypt) needs no pin.
+  yet, §10). A real certificate (`tailscale cert`, Let's Encrypt) needs no pin.
 - **Folder:** a path the app's file dialog returned. No login.
 
 ### 4.6 The platform document
@@ -252,12 +249,12 @@ trait Document: Send + Sync {
 
 - Work is a **job**: *(dataset, action, key, store, payload)*, action one of push, pull, upload, download,
   remove, reconcile. `key` and `store` may be absent: a job without a store is the app's to spread over its
-  stores (Book Reader uploads a book to every store that lacks it in one job). `payload` is the app's JSON
-  (a position's place and percent); it is kept in the outbox and handed back to the app's `run`.
+  stores (one upload of a blob to every store that lacks it). `payload` is the app's JSON
+  (the value to push); it is kept in the outbox and handed back to the app's `run`.
 - The **outbox** is persisted in `synckit.json` (written atomically, temp file + rename) on every change, so
   it survives a restart and a crash.
 - **Coalescing:** a new job for the same *(dataset, key, store, action)* replaces the waiting one (a newer
-  position replaces the older one waiting for the same store); its tries start over. A reconcile queues
+  value replaces the older one waiting for the same store); its tries start over. A reconcile queues
   only work that is not waiting yet, so a failing job keeps its wait.
 - **Per store:** a job exists per store; one store failing never holds another.
 
@@ -265,17 +262,17 @@ trait Document: Send + Sync {
 
 | Trigger | What runs |
 |---|---|
-| `changed(dataset, key)` from the app | after the dataset's **settle time** (no further change for that long; default 2 s, PswManager 10 s), push jobs for every connected store |
+| `changed(dataset, key)` from the app | after the dataset's **settle time** (no further change for that long; the app sets it, 2 s suits most), push jobs for every connected store |
 | the app comes to the front / starts | pull for every dataset (once per start: a silent startup pull), then due jobs |
 | the network comes back, or becomes unmetered | due jobs |
 | `sync_now()` from the app | every dataset, every store, back-off and blocks ignored once; class A files `verify` refused are checked again on their next pass |
 | `wake()` from the app (a window came to the front) | due jobs |
-| `request_reconcile(dataset)` from the app (a scan found new books) | that dataset's reconcile |
+| `request_reconcile(dataset)` from the app (a scan found new files) | that dataset's reconcile |
 | `run_now(pick)` from the app | the jobs `pick` chooses, at once and in the caller's thread |
 | `drain(pick, deadline)` from the app (the last window closing) | the jobs `pick` chooses, in the caller's thread, waiting for the worker where it holds their dataset and store, until none of them may run now or the deadline passes; returns those still owed |
 | reconcile timer (per dataset, `reconcile_every`, off when unset) | compares local and remote state (class C / D) and queues what is missing |
 | the worker's minute | due jobs (a metered network turning unmetered is noticed here) |
-| poll timer (per store) | not built: no app needs it yet |
+| poll timer (per store) | not built (§10) |
 
 Nothing starts while a job is running for the same dataset and store; such a job waits in the outbox for the
 next round (§5.3), which is the dataset's one more pass.
@@ -333,14 +330,14 @@ Per store, one state, which the app shows (a row in settings, a status line, a t
 | `Error { message, since }` | the last failure, until a sync succeeds (a `Forbidden` failure's message says the login may not do this here) |
 
 A change of state reaches the app's `Handler::event` as `Event::Store { id, state }`; `store_state(id)`
-reads it. After each round the app's `Handler::ran` gets the jobs that ran and how (Book Reader reports the
-books that arrived). The app never polls SyncKit in a loop. A `Syncing` state and per-dataset results for
-class A come with PswManager.
+reads it. After each round the app's `Handler::ran` gets the jobs that ran and how (to report the
+files that arrived, for example). The app never polls SyncKit in a loop. A `Syncing` state and per-dataset
+results for class A are not built.
 
 ### 5.6 Device id and the state file
 
 - A **device id** is made once per installation (random, 128 bits, hex) and kept in `synckit.json`; the app
-  may pass its own existing id instead (Book Reader keeps its device id).
+  may pass its own existing id instead.
 - `synckit.json` lives in the folder the app names (its data folder). Deleting it loses nothing of the
   app's: the next pass starts from comparing local and remote state (§6). It is written to a temporary
   file, flushed to the disk and renamed over the old one, so a crash or a power cut leaves one or the other.
@@ -355,7 +352,7 @@ picked on a NAS).
 
 ### 6.1 Class A — one file with a merge of its own
 
-For data that is one file with a format-defined merge (KDBX).
+For data that is one file with a format-defined merge.
 
 - **Layout:** `<file name>` the person chose, anywhere under the root (an existing file can be linked).
 - **SyncKit remembers:** the remote file's content hash at the last sync, the app's mark of the local file
@@ -422,7 +419,7 @@ For data that is one file with a format-defined merge (KDBX).
 
 ### 6.2 Class B — registers by key, newest wins
 
-For values by key where the newest is right (reading positions, per-key settings).
+For values by key where the newest is right (per-key settings, the last place in a document).
 
 - **Layout:** `<dataset>-<device id>.json` — **each device writes only its own file**, so two devices never
   write the same file and no conditional write is needed.
@@ -431,14 +428,14 @@ For values by key where the newest is right (reading positions, per-key settings
 - **Merge:** read every `<dataset>-*.json`; per key, the record with the newest `time` wins; equal times —
   the greater device id. A broken file of another device is passed over (`Data`), the rest merges.
 - **Functions:** `registers(store, layout, format)` merges every device's file; `write_own(store, layout,
-  device, format, records)` writes this device's. The app decides what a newer remote value does (Book
-  Reader offers a jump; a startup pull applies silently).
+  device, format, records)` writes this device's. The app decides what a newer remote value does
+  (offer it to the person, or apply it silently).
 - **Clock:** the device's own clock. A device far off can misorder records; that is accepted for one person
-  (§11).
+  (§10).
 
 ### 6.3 Class C — a set with removals
 
-For membership (the books in a library, bookmarks, tags).
+For membership (the files in a collection, bookmarks, tags).
 
 - **Layout:** `<dataset>-<device id>.json`, as class B.
 - **Record:** `{ "key": …, "added": <ms>, "removed": <ms or null>, "device": <id> }` plus optional
@@ -460,19 +457,19 @@ For membership (the books in a library, bookmarks, tags).
 
 ### 6.4 Class D — blobs addressed by content
 
-For big files that do not change (book files, attachments).
+For big files that do not change (documents, attachments).
 
 - **Layout:** `<prefix>-<sha256 or the app's fingerprint>-<name>`; membership and metadata through a class C
   dataset the app pairs it with.
 - **Upload** when a store lacks the blob; **download** verifies the hash (or the app's `verify`) before the
   file lands; a failed check tries the next store.
-- **Order:** the app's `priority(key)` (books being read first, then newest); `Full` stores keep the blob
+- **Order:** the app's `priority(key)` (what is in use first, then newest); `Full` stores keep the blob
   waiting (§5.3); `wifi_only` by default.
-- **Large first downloads:** above a limit the app sets (Book Reader: 10 files or 100 MB) the app's
+- **Large first downloads:** above a limit the app sets (a number of files, a size) the app's
   reconcile queues no downloads and asks the person first; SyncKit has no part in it.
 - **Functions:** `download_blob(store, name, verify)` checks the bytes before they are handed over (`Data`
   when `verify` refuses, so the caller tries the next store). The upload order, landing and naming are the
-  app's, in its `run`. A per-device file the app reads whole (Book Reader's lists of catalogs) is found with
+  app's, in its `run`. A per-device file the app reads whole, in a format of its own, is found with
   `Layout::files`.
 
 ### 6.5 Compatibility with layouts already in stores
@@ -480,10 +477,10 @@ For big files that do not change (book files, attachments).
 An app's existing files keep working. A dataset's **layout** (`Layout { prefix, suffix, legacy }`,
 `<prefix><device id><suffix>` per device; SyncKit's own is `<dataset>-<device id>.json`) and **format**
 (`trait Format<R> { parse, render }`; SyncKit's own is `Json`, `{ "version": 1, "records": [ … ] }`) come
-from the app. Book Reader's `positions-<device>.json` and `books-<device>.json` keep their released shapes
-through Book Reader's formats over registers and members; `book-<fingerprint>-<name>` matches class D. A
-legacy file (Book Reader's shared `sync-state.json`, `sync-books.json`) is the layout's `legacy`: read after
-every device's file, never written. SyncKit never renames or reshapes a file an app has already released.
+from the app. Per-device files released before the app used SyncKit keep their names and shapes through the
+app's own layout and format over registers and members; blobs named `<prefix>-<fingerprint>-<name>` match
+class D. A legacy file (one all devices shared) is the layout's `legacy`: read after every device's file,
+never written. SyncKit never renames or reshapes a file an app has already released.
 
 ### 6.6 Devices that are gone, and old removals
 
@@ -494,12 +491,12 @@ new id, and its files are read on every merge from then on.
   latest event (`last_written`). There is no separate heartbeat file: a device that only reads looks quiet,
   and forgetting it loses nothing (below), it writes its file again the next time it has something to say.
 - **Quiet devices are shown, never removed by themselves.** The app takes the newest time across its
-  datasets and stores and lists the devices quiet for `KEEP_MS` (180 days) with that date; the reader
+  datasets and stores and lists the devices quiet for `KEEP_MS` (180 days) with that date; the person
   forgets them with a button.
 - **Forgetting keeps the merge the same.** `forget_members` moves the records only the forgotten devices hold,
   and that win, into this device's own file, then deletes their files. `forget_registers` does the same and
-  returns the records it moved: an app that writes its own registers file whole (Book Reader's positions)
-  keeps them in its own state too, or its next write would drop them. A forgotten device that comes back
+  returns the records it moved: an app that writes its own registers file whole keeps
+  them in its own state too, or its next write would drop them. A forgotten device that comes back
   writes its files again; what it held meanwhile lives on in this device's file.
 - **Old removals go silently.** `tidy_removals` forgets, in this device's own file, an element whose latest
   event is a removal older than `KEEP_MS`: its addings at once, the removal once no other device's file
@@ -531,7 +528,8 @@ trait Platform: Send + Sync {
 - `network()` is for the app's own `files_allowed` (§5.4) and its screens; SyncKit does not read it.
 - Credential keys are the app's: each store is given its key (`CloudSetup.credential_key`), and SyncKit
   enforces nothing. A new app namespaces them, `<app>:synckit:<store>:<account>`, so two apps under one
-  Windows user never meet; apps that already keep tokens under their own names keep those (§10).
+  Windows user never meet; apps that already keep tokens under their own names keep those, so no one signs in
+  again.
 - Android background work (WorkManager) is the app's: it calls the engine's `run_now` from its worker, or
   `drain` with a deadline that fits the worker's time.
 
@@ -539,7 +537,7 @@ trait Platform: Send + Sync {
 
 ```rust
 let engine = Engine::start(data_dir, Some(device_id), datasets, handler)?;  // spawns the worker
-engine.changed("positions", Some(key), payload);       // a push for every store `stores` names; returns at once
+engine.changed("settings", Some(key), payload);        // a push for every store `stores` names; returns at once
 engine.queue(jobs);                                    // the app's own jobs
 engine.sync_now();
 engine.unblock("webdav");                              // a store connected again
@@ -569,8 +567,8 @@ and keeps it, and SyncKit's engine names stores by id only.
   untouched; `synckit.json` stays; turning it on again continues from there.
 - **A store disconnected:** its login is deleted, and a renewal in flight through any store on that key in
   the app's process does not bring it back; its files in the store stay; its jobs are dropped.
-- **Files left in a store stay readable without SyncKit:** a KDBX opens in Keepass2Android, a blob keeps its
-  name, JSON records are plain JSON.
+- **Files left in a store stay readable without SyncKit:** a class A file is the app's own format,
+  untouched, a blob keeps its name, JSON records are plain JSON.
 
 ## 8. Security
 
@@ -600,8 +598,8 @@ and keeps it, and SyncKit's engine names stores by id only.
   record is lost by a merge.
 - **Store tests** against real servers, opt-in by environment: a local dav-server always, the NAS's WebDAV
   and a UNC folder when `SYNCKIT_DAV_*` / `SYNCKIT_FOLDER` are set, clouds by hand before a release.
-- **Compatibility:** files an app has already released are read and written byte-for-byte as before
-  (fixtures from Book Reader and PswManager).
+- **Compatibility:** files already in stores (§6.5) are read and written byte-for-byte as before (fixtures of
+  released layouts).
 - **CI:** Windows x64 and ARM64 build and test; Android arm64 build (the NDK's clang for ring); `cargo
   clippy`, `cargo audit`, Dependabot. A build with only `folder` is tested on its own, and its dependency
   tree is checked to hold no HTTP or TLS crate (`ring`, `rustls`, `reqwest`, `hyper`).
@@ -612,43 +610,16 @@ offline-and-back case. The property tests draw records from fixed seeds, so a fa
 shows it. CI is `.github/workflows/ci.yml`, on every pull request against `main` and every push to it;
 `cargo clippy` fails on a warning. Class A's tests (`file::tests`) meet the matrix's cases only it reaches:
 another device's write between decision and upload, and a weak tag right after a write. Not built yet: the
-compatibility fixtures (they come with each app's move to SyncKit).
+compatibility fixtures.
 
-## 10. Adoption
-
-New stores are written only in SyncKit — the first app to get WebDAV moves to it. In the end SyncKit holds
-every store an app syncs with, the clouds included; how an app gets there depends on its shape.
-
-| Step | What | When |
-|---|---|---|
-| 0 | Spike: OpenDAL, the NAS's WebDAV, a UNC folder, builds, size | done (29.11.2026) |
-| 1 | This specification | done (29.11.2026) |
-| 2 | **Book Reader, all at once:** WebDAV and a folder through SyncKit; its engine and classes B, C, D become SyncKit's; **its three clouds move over as they are** (§4.2). KOSync's client stays the app's; to the engine it is one more store id, so there is one engine | done (7.12.2026): SyncKit v0.1.0, Book Reader PR #154 |
-| 3 | **PswManager, in parts:** WebDAV and a folder through SyncKit, class A with its KeePass merge as the hook. A database synced with a cloud keeps the app's own code for now | done (8.12.2026): SyncKit v0.4.0, PswManager PRs #436, #437 |
-| 4 | **PswManager's clouds** move onto SyncKit's clients: the differences between the two apps' cloud code are listed and settled first (errors, retries, Drive duplicates, name escaping), and the conditional uploads class A needs are added | done (10.12.2026): the differences settled (§4.2) and the clouds' conditional writes added in SyncKit v0.5.0, PswManager PR #440 |
-| 5 | Clouds rebuilt on OpenDAL — optional, only for a reason (a fix OpenDAL already has, less code); its conditional writes confirmed per cloud first | when there is a reason |
-| 6 | A new app uses SyncKit from its first day | a new app with sync |
-
-Why the two apps differ:
-
-- **Book Reader sends every change to every connected store** (positions and books fan out). Moving its
-  engine without its clouds would leave two engines side by side — two outboxes, two sets of retries, two
-  statuses — so the engine and every store move together.
-- **PswManager syncs each database with one remote file.** A database on the NAS can go through SyncKit
-  while one in a cloud still uses the app's code; nothing is shared between the two paths. This
-  in-between state is deliberate: the password manager moves the smallest part first.
-
-Each step keeps the app's released layout (§6.5), its credential keys (mapped, §7.2 — no one signs in again)
-and its tests green.
-
-## 11. Open questions
+## 10. Open questions
 
 - **Clock** for classes B and C: the device's clock (now), the store's time from its metadata, or a hybrid
   logical clock.
 - **WebDAV conditional write:** keep SyncKit's own `PUT`, or contribute `write_with_if_match` to OpenDAL's
   webdav service.
 - **A NAS over https:** pinning (§4.5) as the default, or a real certificate as a setup step.
-- **HTTP stack:** OpenDAL's reqwest (+1.2 MB, a second stack next to the apps' ureq) or an `HttpTransport`
+- **HTTP stack:** OpenDAL's reqwest (+1.2 MB, a second stack next to SyncKit's own ureq) or an `HttpTransport`
   over ureq.
 - **Notifications** instead of the poll timer: Dropbox longpoll, Drive changes, Graph delta; none for WebDAV.
 - **SMB from Android**, once OpenDAL has an SMB service.
