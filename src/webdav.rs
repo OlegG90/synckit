@@ -438,7 +438,8 @@ mod tests {
     }
 
     /// A server on a free local port that answers a `PUT` with `status` from
-    /// its headers alone, and closes only if it was asked to.
+    /// its headers alone (and a `Location`, for a redirect), and closes only if
+    /// it was asked to.
     fn refusing_unread(status: u16) -> String {
         use std::io::{BufRead, BufReader, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -447,7 +448,7 @@ mod tests {
             let mut kept = Vec::new();
             for stream in listener.incoming().flatten() {
                 let headers: Vec<String> = BufReader::new(&stream).lines().map_while(Result::ok).take_while(|line| !line.is_empty()).collect();
-                let _ = write!(&stream, "HTTP/1.1 {status} No\r\nContent-Length: 0\r\n\r\n");
+                let _ = write!(&stream, "HTTP/1.1 {status} No\r\nLocation: /moved\r\nContent-Length: 0\r\n\r\n");
                 if !headers.iter().any(|line| line.eq_ignore_ascii_case("connection: close")) {
                     kept.push(stream);
                 }
@@ -465,6 +466,8 @@ mod tests {
         assert_eq!(changed.unwrap_err().kind, Kind::Changed);
         let turned_down = store(&refusing_unread(401)).put("db.kdbx", &file, Precondition::None);
         assert_eq!(turned_down.unwrap_err().kind, Kind::SignIn);
+        let sent_on = store(&refusing_unread(302)).put("db.kdbx", &file, Precondition::None);
+        assert_eq!(sent_on.unwrap_err().kind, Kind::Http { status: 302 });
     }
 
     /// A server on a free local port that answers everything under `/sync` with
@@ -487,6 +490,7 @@ mod tests {
     #[test]
     fn a_redirected_write_is_never_taken_as_done() {
         let tag = || Precondition::IfMatch(Revision::Strong("\"1\"".into()));
+        let elsewhere = crate::http::tests::serve(|_| "HTTP/1.1 200 OK\r\nETag: \"2\"\r\nContent-Length: 0\r\n\r\n".into());
         for user in ["", "me"] {
             for status in [301, 302, 303] {
                 let store = store_as(&redirecting(status, "/moved"), user);
@@ -497,10 +501,11 @@ mod tests {
                 assert_eq!(store.delete("a.json", tag()).unwrap_err().kind, Kind::Http { status }, "{user:?}");
             }
             for status in [301, 302, 303, 307, 308] {
-                let store = store_as(&redirecting(status, &redirecting(status, "/").replace("/sync", "/moved")), user);
-                let put = store.put("a.json", b"file", Precondition::None).unwrap_err();
-                assert!(put.message.contains("another server"), "{status} {user:?}: {}", put.message);
-                assert!(store.delete("a.json", tag()).is_err(), "{status} {user:?}");
+                let store = store_as(&redirecting(status, &elsewhere), user);
+                for refused in [store.put("a.json", b"file", Precondition::None).map(drop), store.delete("a.json", tag())] {
+                    let message = refused.unwrap_err().message;
+                    assert!(message.ends_with(&format!("another server, {elsewhere}")), "{status} {user:?}: {message}");
+                }
             }
         }
     }

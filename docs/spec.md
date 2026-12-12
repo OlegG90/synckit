@@ -578,11 +578,11 @@ and keeps it, and SyncKit's engine names stores by id only.
   credential store, never in `synckit.json`, logs or error messages. An access token lives in memory.
 - **What leaves the device:** only requests to the configured stores. No telemetry, no other host. A request
   of SyncKit's own that carries a login, or is more than a `GET`, follows a redirect only to the same origin
-  (scheme, host, port), checked before it is sent again, so a login or a file never goes to another host or
-  over plain http. It is repeated as it is (`307`, `308`; a `GET` on any redirect) or fails: a `301`, `302` or
-  `303` to a write is never followed with a `GET`, whose success would pass for the write's. A listing's next
-  page (OneDrive) is taken only from the API's own host. A WebDAV address carrying a user name or password is refused: the
-  login has its own fields and never shows up in a message.
+  (scheme, host, port), checked before it is sent again, so a redirect never takes a login or a file to
+  another host or to plain http. It is repeated as it is (`307`, `308`; a `GET` on any redirect) or fails: a
+  `301`, `302` or `303` to a write is never followed with a `GET`, whose success would pass for the write's. A
+  listing's next page (OneDrive) is taken only from the API's own host. A WebDAV address carrying a user name
+  or password is refused: the login has its own fields and never shows up in a message.
 - **Inputs from a store are untrusted:** sizes are bounded (a records file 16 MiB, passed over unread when
   its listing says it is bigger; an API answer 16 MiB, a file 300 MiB, both cut off while reading; a listing
   100,000 entries, paging stops there); a broken record is `Data`; a blob is verified before it lands.

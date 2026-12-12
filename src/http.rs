@@ -13,7 +13,7 @@ use ureq::Agent;
 
 /// The largest answer of an API (a listing page, a token) read (spec §8).
 const API_LIMIT: u64 = crate::classes::MAX_RECORDS_BYTES;
-/// How many times a request bound to its server follows it on.
+/// How many times a request that stays on its server is sent on there.
 const MAX_HOPS: usize = 5;
 const TIMEOUT: Duration = Duration::from_secs(60);
 /// How long to wait for a server to pick up: one that is off says nothing at all.
@@ -86,14 +86,15 @@ pub fn send_file(method: &str, url: &str, headers: &[(&str, &str)], body: &[u8])
 
 /// Sends a request and reads at most `limit` of the answer. A request that
 /// carries a login, or is more than a `GET`, follows its server on only to the
-/// same origin (scheme, host and port), checked before it is sent again, so
-/// the login and what is sent never go to another server or over plain http; a
-/// `GET` without (a cloud's short-lived download address) may follow anywhere.
+/// same origin (scheme, host and port), checked before it is sent again, so a
+/// redirect never takes the login or what is sent to another server or to plain
+/// http; a `GET` without a login (a cloud's short-lived download address) may
+/// follow anywhere.
 /// A redirect that asks for a `GET` in place of another request is a failure:
 /// the answer to that `GET` would say nothing of whether the request was done.
 fn exchange(method: &str, url: &str, headers: &[(&str, &str)], body: &[u8], limit: u64) -> Result<Reply, StoreError> {
     let carries_login = headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("authorization"));
-    let bound = carries_login || method != "GET";
+    let same_origin_only = carries_login || method != "GET";
     let mut url = url.to_string();
     for _ in 0..=MAX_HOPS {
         let mut request = ureq::http::Request::builder().method(method).uri(url.as_str());
@@ -102,17 +103,17 @@ fn exchange(method: &str, url: &str, headers: &[(&str, &str)], body: &[u8], limi
         }
         let request = request.body(body).map_err(|e| StoreError::unsupported(format!("{method} {}: {e}", host_of(&url))))?;
         let failed = |e: ureq::Error| failure(&e, &url);
-        let mut response = if bound {
+        let mut response = if same_origin_only {
             agent().run(agent().configure_request(request).max_redirects(0).max_redirects_will_error(false).build()).map_err(failed)?
         } else {
             agent().run(request).map_err(failed)?
         };
         let header = |name: &str| response.headers().get(name).and_then(|v| v.to_str().ok()).map(str::to_string);
         let status = response.status().as_u16();
-        if bound && (300..400).contains(&status) {
+        if same_origin_only && (300..400).contains(&status) {
             if let Some(next) = header("location").and_then(|to| url::Url::parse(&url).ok()?.join(&to).ok()) {
                 if origin_of(next.as_str()) != origin_of(&url) {
-                    return Err(StoreError::other(format!("{} sent the request on to another server", host_of(&url))));
+                    return Err(StoreError::other(format!("{} sent the request on to another server, {}", host_of(&url), origin_of(next.as_str()))));
                 }
                 // Only 307 and 308 repeat the request as it is.
                 if method != "GET" && !matches!(status, 307 | 308) {
@@ -333,6 +334,18 @@ pub(crate) mod tests {
         assert_eq!(send("GET", &format!("{server}/file"), &login, &[]).unwrap().body, b"ok");
         let refused = send("GET", &format!("{server}/away"), &login, &[]).unwrap_err();
         assert!(refused.message.contains("another server"), "{}", refused.message);
+    }
+
+    #[test]
+    fn only_a_get_follows_a_redirect_that_is_not_a_repeat() {
+        let server = serve(|line| match line.contains("/moved") {
+            true => "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".into(),
+            false => "HTTP/1.1 302 Found\r\nLocation: /moved\r\nContent-Length: 0\r\n\r\n".into(),
+        });
+        for headers in [&[][..], &[("Authorization", "Bearer t")]] {
+            assert_eq!(send("GET", &server, headers, &[]).unwrap().body, b"ok");
+            assert_eq!(send("POST", &server, headers, b"form").unwrap_err().kind, Kind::Http { status: 302 });
+        }
     }
 
     #[test]
