@@ -1,7 +1,8 @@
 # SyncKit — Specification
 
-Status: **draft 1**, 29.11.2026. Nothing is implemented yet; `spikes/` holds the probes this draft relies on
-(results in `spikes/RESULTS.md`).
+Status: **draft 1**, 29.11.2026, kept current with the code since. Adoption steps 0–4 are done (§10);
+what is still undecided is in §11. `spikes/` holds the probes the draft relied on (results in
+`spikes/RESULTS.md`).
 
 SyncKit is a Rust library that gives a Tauri app (Windows and Android) synchronisation between one person's
 devices **as an add-on**. The app declares what its data looks like; SyncKit brings the stores, sign-in, a
@@ -204,8 +205,8 @@ One error type for every store; each kind has one handling in the engine (§5.3)
   transport on start, as `opendal-http-transport-reqwest` with `rustls-no-provider` requires, and gives it to
   its own client, ureq, which would otherwise fall back to aws-lc-rs). A NAS with a
   self-signed certificate (QNAP's default) is refused by normal validation; the store may instead **pin the
-  certificate's SHA-256 fingerprint**, shown to the person once when the store is set up. A real
-  certificate (`tailscale cert`, Let's Encrypt) needs no pin.
+  certificate's SHA-256 fingerprint**, shown to the person once when the store is set up (not implemented
+  yet, §11). A real certificate (`tailscale cert`, Let's Encrypt) needs no pin.
 - **Folder:** a path the app's file dialog returned. No login.
 
 ### 4.6 The platform document
@@ -624,7 +625,7 @@ every store an app syncs with, the clouds included; how an app gets there depend
 | 1 | This specification | done (29.11.2026) |
 | 2 | **Book Reader, all at once:** WebDAV and a folder through SyncKit; its engine and classes B, C, D become SyncKit's; **its three clouds move over as they are** (§4.2). KOSync's client stays the app's; to the engine it is one more store id, so there is one engine | done (7.12.2026): SyncKit v0.1.0, Book Reader PR #154 |
 | 3 | **PswManager, in parts:** WebDAV and a folder through SyncKit, class A with its KeePass merge as the hook. A database synced with a cloud keeps the app's own code for now | done (8.12.2026): SyncKit v0.4.0, PswManager PRs #436, #437 |
-| 4 | **PswManager's clouds** move onto SyncKit's clients: the differences between the two apps' cloud code are listed and settled first (errors, retries, Drive duplicates, name escaping), and the conditional uploads class A needs are added | SyncKit's part done (10.12.2026): the differences settled (§4.2) and the clouds' conditional writes added; PswManager moves when its cloud code has to change |
+| 4 | **PswManager's clouds** move onto SyncKit's clients: the differences between the two apps' cloud code are listed and settled first (errors, retries, Drive duplicates, name escaping), and the conditional uploads class A needs are added | done (10.12.2026): the differences settled (§4.2) and the clouds' conditional writes added in SyncKit v0.5.0, PswManager PR #440 |
 | 5 | Clouds rebuilt on OpenDAL — optional, only for a reason (a fix OpenDAL already has, less code); its conditional writes confirmed per cloud first | when there is a reason |
 | 6 | A new app uses SyncKit from its first day | a new app with sync |
 
