@@ -296,9 +296,15 @@ pub(crate) mod tests {
                     header.clear();
                 }
                 let length = headers.iter().find(|(name, _)| name == "content-length").and_then(|(_, value)| value.parse().ok()).unwrap_or(0);
+                if headers.iter().any(|(name, _)| name == "expect") {
+                    let _ = (&stream).write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
+                }
                 let mut body = vec![0; length];
                 let _ = reader.read_exact(&mut body);
-                let _ = (&stream).write_all(answer(&line, &headers, &body).as_bytes());
+                // One answer a connection, and the client is told: it would
+                // send its next request into the closed one otherwise.
+                let answer = answer(&line, &headers, &body).replacen("\r\n", "\r\nConnection: close\r\n", 1);
+                let _ = (&stream).write_all(answer.as_bytes());
             }
         });
         address

@@ -157,13 +157,24 @@ impl WebDav {
         run(async move { op.create_dir(&dir).await.map_err(WebDav::error("create folder")) })
     }
 
-    /// One `PUT`: the revision it made, or the answer that refused it.
+    /// One `PUT`: the revision it made, or the answer that refused it. The file
+    /// is sent once the server says it wants it (`Expect: 100-continue`), or
+    /// says nothing for a second: one that refuses a `PUT` by its headers may
+    /// close without reading the file, and sending into that breaks the
+    /// connection before its answer is read.
     fn put_once(&self, path: &str, data: &[u8], condition: &Option<(&'static str, String)>) -> Result<Result<Revision, http::Reply>, StoreError> {
         let mut headers = vec![("Content-Type", "application/octet-stream")];
         if let Some((name, value)) = condition {
             headers.push((name, value.as_str()));
         }
-        let reply = self.send("PUT", path, &headers, data)?;
+        let mut reply = match data.is_empty() {
+            true => self.send("PUT", path, &headers, data)?,
+            false => self.send("PUT", path, &[headers.as_slice(), &[("Expect", "100-continue")]].concat(), data)?,
+        };
+        // Expectation Failed: a server that takes no `Expect` gets the file without.
+        if reply.status == 417 {
+            reply = self.send("PUT", path, &headers, data)?;
+        }
         if !(200..300).contains(&reply.status) {
             return Ok(Err(reply));
         }
@@ -399,7 +410,7 @@ mod tests {
 
     /// A server on a free local port that answers every request with `status`.
     fn refusing(status: u16) -> String {
-        let server = crate::http::tests::serve(move |_| format!("HTTP/1.1 {status} No\r\nContent-Length: 2\r\nConnection: close\r\n\r\nno"));
+        let server = crate::http::tests::serve(move |_| format!("HTTP/1.1 {status} No\r\nContent-Length: 2\r\n\r\nno"));
         format!("{server}/sync")
     }
 
@@ -416,6 +427,41 @@ mod tests {
         assert_eq!(put.kind, Kind::Forbidden);
         assert!(put.message.contains("may not do this here"), "{}", put.message);
         assert_eq!(forbidden.delete("a.json", Precondition::None).unwrap_err().kind, Kind::Forbidden);
+    }
+
+    /// A server on a free local port that answers a `PUT` with `status` from
+    /// its headers alone and closes, as servers do with a file they refuse.
+    fn refusing_unread(status: u16) -> String {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}/sync", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let headers = BufReader::new(&stream).lines().map_while(Result::ok).take_while(|line| !line.is_empty());
+                headers.for_each(drop);
+                let _ = write!(&stream, "HTTP/1.1 {status} No\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            }
+        });
+        address
+    }
+
+    #[test]
+    fn a_refusal_that_leaves_the_file_unread_is_still_heard() {
+        // Larger than the sockets' buffers: the file can't all be on its way
+        // before the server closes.
+        let file = vec![0; 16 << 20];
+        let changed = store(&refusing_unread(412)).put("db.kdbx", &file, Precondition::IfMatch(Revision::Strong("\"1\"".into())));
+        assert_eq!(changed.unwrap_err().kind, Kind::Changed);
+        assert_eq!(store(&refusing_unread(401)).put("db.kdbx", &file, Precondition::None).unwrap_err().kind, Kind::SignIn);
+    }
+
+    #[test]
+    fn a_server_that_takes_no_expectation_gets_the_file_without() {
+        let server = crate::http::tests::serve_requests_with_headers(|_, headers, body| {
+            let status = if headers.iter().any(|(name, _)| name == "expect") { 417 } else if body == b"a" { 201 } else { 400 };
+            format!("HTTP/1.1 {status} X\r\nETag: \"1\"\r\nContent-Length: 0\r\n\r\n")
+        });
+        assert_eq!(store(&format!("{server}/sync")).put("a.json", b"a", Precondition::None), Ok(Revision::Strong("\"1\"".into())));
     }
 
     #[test]
