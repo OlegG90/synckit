@@ -5,18 +5,17 @@ to Claude Code.
 
 ## The project
 
-SyncKit ([github.com/OlegG90/synckit](https://github.com/OlegG90/synckit), public, MIT) is a Rust library that gives the maintainer's Tauri apps (Book Reader, PswManager, later others)
-synchronisation between one person's devices **as an add-on**: stores (WebDAV and a network folder first,
-clouds as extras), sign-in, a background engine and merge rules for common kinds of data. The source of
-truth is [docs/spec.md](docs/spec.md). The library is one crate, `synckit`, at the repository root, with
-a cargo feature per store (spec §3); `spikes/` holds the probes the spec relies on, with results in
-[spikes/RESULTS.md](spikes/RESULTS.md).
+SyncKit ([github.com/OlegG90/synckit](https://github.com/OlegG90/synckit), public, MIT) is a Rust
+library that gives a Tauri app synchronisation between one person's devices **as an add-on**: stores
+(WebDAV and a network folder first, clouds as extras), sign-in, a background engine and merge rules for
+common kinds of data. The source of truth is [docs/spec.md](docs/spec.md). The library is one crate,
+`synckit`, at the repository root, with a cargo feature per store (spec §3); `spikes/` holds the probes
+the spec relies on, with results in [spikes/RESULTS.md](spikes/RESULTS.md).
 
 | Path | What |
 |---|---|
 | `docs/spec.md` | The specification (behaviour, interfaces, adoption steps, open questions) |
-| `docs/consumers.md` | The apps that use SyncKit: tag, features, datasets, the API they rely on |
-| `.github/ISSUE_TEMPLATE/app-request.md` | The form an app's request comes in |
+| `.github/ISSUE_TEMPLATE/feature-request.md` | The form a request for new functionality comes in |
 | `src/store.rs`, `error.rs` | The `Store` interface and its one error type |
 | `src/webdav.rs`, `folder.rs`, `dal.rs` | WebDAV and a folder, over OpenDAL |
 | `src/cloud.rs`, `dropbox.rs`, `gdrive.rs`, `onedrive.rs`, `oauth.rs`, `http.rs` | The clouds and their sign-in |
@@ -39,28 +38,23 @@ a cargo feature per store (spec §3); `spikes/` holds the probes the spec relies
 - **Nothing is silently lost:** no write over another device's unseen write, no overwrite of a file that
   cannot be read, deletions are records.
 
-## Changes an app asks for
+## Requests for new functionality
 
-Most changes start in one app's work. They are designed here, for every app in
-[docs/consumers.md](docs/consumers.md), not for the one that asked.
+SyncKit stands on its own: it answers for its API, its layouts and its versions. Which apps use it, on
+which version, and when they move is not tracked or weighed here.
 
-- **Work on SyncKit happens in this repository,** in a session or by an agent started here. A session in
-  an app does not edit SyncKit (its checkout, a path dependency or Cargo's git cache); it files an issue
-  with the *Request from an app* form and keeps a workaround in the app meanwhile.
-- **Restate the request as a capability** before designing it. If it cannot be said without the app's
-  words (books, catalogs, KOSync, databases, entries, KeePass), the request is about the app, and the
+- **Work on SyncKit happens in this repository,** in a session or by an agent started here. Work on an
+  app does not edit SyncKit (its checkout, a path dependency or Cargo's git cache); what is missing is
+  asked for with an issue (the *Feature request* form).
+- **Restate the request as a capability** in SyncKit's own terms (stores, datasets, classes, the engine,
+  the platform) before designing it. If it cannot be said without the words of one app's domain, the
   answer is a hook or a setting the app fills in, not a feature here.
+- **Decide on the principles** (*Principles that decide design questions*) **and the spec,** not on who
+  asks. A feature goes in when it is part of synchronisation and makes sense to an app of any domain.
+- **Take the smallest form that does it:** the API as it is, then an extension point (a hook, a trait
+  method with a default, a field in `Dataset` or the platform), then a feature.
 - **Names test:** code, doc comments and the spec carry no app's terms. Tests may use made-up app-like
   data.
-- **Second app test:** a feature goes in when two apps need it, or the spec already plans it for a
-  second one. Until then, prefer the smallest extension point (a hook, a trait method with a default,
-  a field in `Dataset` or the platform) that lets the asking app do it itself.
-- **Keeping the apps compiling is the apps' work.** An app stays on its tag until it moves in its own
-  PR, and adapts to the new API there. A breaking change to the API comes with a new minor version
-  (0.x); SyncKit does not build the apps or wait for them. Layouts and credential keys already in
-  stores are different: they are the users' data (see *Rules*).
-- **The PR has an *Apps* section:** for each app in `docs/consumers.md`, what changes for it (nothing, a
-  new option, what it must change when it moves to the new tag), and the request's issue (`Closes #n`).
 - Record design decisions that change what SyncKit promises in the spec, in the same branch; the
   maintainer's decisions log (see `CLAUDE.md`) gets one line per decision.
 
@@ -73,14 +67,14 @@ Most changes start in one app's work. They are designed here, for every app in
   addresses in code, tests, docs, logs, issues or PRs. Tests use made-up data and local servers.
 - **The spec changes with the code.** A change in behaviour or interface updates `docs/spec.md` in the
   same branch; a finding from a probe goes into `spikes/RESULTS.md`.
-- **Released layouts are a contract.** File names and formats the apps have already put into stores
-  (spec §6.5) and keys they keep credentials under are never renamed or reshaped without a migration.
+- **Released layouts are a contract.** File names and formats already in stores (spec §6.5) and the keys
+  credentials are kept under (spec §7.2) are the users' data: never renamed or reshaped without a
+  migration.
 - **Write like the surrounding code:** its naming, comment density and style. Doc comments say what a
   function does for its caller in plain sentences.
-- **No formatters.** Neither `rustfmt` / `cargo fmt` nor Prettier, as in the apps. Keep each file's line
-  endings.
-- **Dependencies:** rustls on **ring** (never aws-lc-rs), the same TLS stack as the apps; a new
-  dependency is named in the change's summary with why it is needed.
+- **No formatters.** Neither `rustfmt` / `cargo fmt` nor Prettier. Keep each file's line endings.
+- **Dependencies:** rustls on **ring** (never aws-lc-rs); a new dependency is named in the change's
+  summary with why it is needed.
 - Delete or overwrite files, branches, tags or data only after the maintainer confirms. Probes against
   real servers work only inside a `synckit-spike-<millis>` folder they create and remove.
 
@@ -95,8 +89,9 @@ Every change goes through a branch and a pull request; nothing is committed to `
 4. **Review** the branch diff for bugs against the spec, and fix what the review confirms.
 5. **Simplify:** a quality pass over the diff, with no change in behaviour.
 6. **Pull request** against `main`: what changed and why, how it was verified (tests, probes against
-   which servers), and the *Apps* section (see *Changes an app asks for*): anything breaking for the
-   apps (a changed interface, layout or credential key).
+   which servers), the request's issue if there is one (`Closes #n`), and a *Compatibility* section:
+   what changes in the public API, the layouts and the credential keys, and what of it is breaking
+   (or "nothing").
 7. **Merging is the maintainer's call.** Before anything that depends on a merge (a tag, deleting a
    branch), check that `gh pr view <n> --json state` says `MERGED`. After the merge: sync `main` and
    delete the branch, locally and on GitHub.
@@ -105,9 +100,9 @@ Spike branches (`spike/…`) hold throwaway probes: steps 4–5 are skipped for 
 
 ## Versions
 
-Apps depend on SyncKit by git tag (`synckit = { git = "https://github.com/OlegG90/synckit", tag =
-"vX.Y.Z" }`), as they do on reader-core. Tags are cut from `main` only, after the merge; an app moves to a
-new tag in its own PR.
+SyncKit is used by git tag (`synckit = { git = "https://github.com/OlegG90/synckit", tag =
+"vX.Y.Z" }`). Tags are cut from `main` only, after the merge. A breaking change to the API comes with a
+new minor version (0.x).
 
 ## Building and testing
 
