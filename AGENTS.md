@@ -110,6 +110,9 @@ new minor version (0.x).
 cargo test                                    # the library, every store feature on
 cargo clippy --all-targets
 cargo test --no-default-features              # the engine and the classes alone
+cargo test --lib on_a_real_server -- --nocapture
+                                              # WebDAV writes on a real server: SYNCKIT_DAV_URL (a folder
+                                              # that is there) / SYNCKIT_DAV_USER / SYNCKIT_DAV_PASS
 
 cd spikes/opendal-probe
 cargo build

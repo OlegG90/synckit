@@ -492,6 +492,76 @@ mod tests {
         assert_eq!(&server.join().unwrap(), b"file");
     }
 
+    /// Removes the check's folder from the server, also when the check fails.
+    struct Cleanup(WebDav, String);
+
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            match self.0.delete(&self.1, Precondition::None) {
+                Ok(()) => println!("removed {}", self.1),
+                Err(e) => println!("{} is left on the server: {e:?}", self.1),
+            }
+        }
+    }
+
+    /// Writes as an app does, with the refusals a server gives to them, in a
+    /// `synckit-spike-<millis>` folder it makes under `address` and removes.
+    fn check_writes(address: &str, user: &str, password: &str) {
+        let open = |address: &str, password: &str| WebDav::new(&WebDavConfig { address: address.into(), user: user.into(), password: Secret::new(password) }).unwrap();
+        let millis = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis();
+        let name = format!("synckit-spike-{millis}");
+        let folder = format!("{}/{name}", address.trim_end_matches('/'));
+        let store = open(&folder, password);
+        let _cleanup = Cleanup(open(address, password), format!("{name}/"));
+        let timed = |what: &str, put: &dyn Fn() -> Result<Revision, StoreError>| {
+            let start = std::time::Instant::now();
+            let done = put();
+            println!("{what}: {:?} in {} ms", done.as_ref().map_err(|e| e.kind), start.elapsed().as_millis());
+            done
+        };
+        let file = vec![7; 16 << 20];
+        let longer = vec![8; file.len() + 1];
+
+        let refused = store.put_once("large/db.bin", &file, &None).unwrap().unwrap_err();
+        println!("a large file into a missing folder is answered {}", refused.status);
+        timed("a small file, its folder made", &|| store.put("a.json", b"{}", Precondition::None)).unwrap();
+        timed("a small file again", &|| store.put("a.json", b"{ }", Precondition::None)).unwrap();
+        let first = timed("a large file, its folder made", &|| store.put("large/db.bin", &file, Precondition::IfAbsent)).unwrap();
+        assert!(store.get("large/db.bin").unwrap().0 == file, "the file is whole");
+        let there = timed("a large file over one that is there", &|| store.put("large/db.bin", &longer, Precondition::IfAbsent));
+        assert_eq!(there.unwrap_err().kind, Kind::Changed);
+        timed("a large file against its revision", &|| store.put("large/db.bin", &longer, Precondition::IfMatch(first.clone()))).unwrap();
+        let stale = timed("a large file against an old revision", &|| store.put("large/db.bin", &file, Precondition::IfMatch(first.clone())));
+        assert_eq!(stale.unwrap_err().kind, Kind::Changed);
+        assert!(store.get("large/db.bin").unwrap().0 == longer, "a refused write leaves the file");
+        // One wrong login only: a server may block an address after a few.
+        if !user.is_empty() {
+            let wrong = open(&folder, "synckit-wrong-password");
+            let turned_down = timed("a large file with a wrong password", &|| wrong.put("large/db.bin", &file, Precondition::None));
+            assert_eq!(turned_down.unwrap_err().kind, Kind::SignIn);
+        }
+    }
+
+    #[test]
+    fn writes_and_their_refusals_on_a_local_server() {
+        let (dir, address) = serve();
+        std::fs::create_dir(dir.path().join("sync")).unwrap();
+        check_writes(&address, "", "");
+        assert_eq!(std::fs::read_dir(dir.path().join("sync")).unwrap().count(), 0, "its folder is removed");
+    }
+
+    /// The same on a real server: a folder that is there in `SYNCKIT_DAV_URL`,
+    /// the login in `SYNCKIT_DAV_USER` and `SYNCKIT_DAV_PASS`. Skipped without.
+    #[test]
+    fn writes_and_their_refusals_on_a_real_server() {
+        let var = |name: &str| std::env::var(name).unwrap_or_default();
+        let address = var("SYNCKIT_DAV_URL");
+        if address.is_empty() {
+            return println!("skipped: SYNCKIT_DAV_URL is not set");
+        }
+        check_writes(&address, &var("SYNCKIT_DAV_USER"), &var("SYNCKIT_DAV_PASS"));
+    }
+
     #[test]
     fn plain_http_is_refused_away_from_home() {
         let config = |address: &str| WebDavConfig { address: address.into(), user: "me".into(), password: Secret::new("pw") };
