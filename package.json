@@ -1,0 +1,8 @@
+{
+  "name": "synckit",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "clean": "node scripts/clean.mjs"
+  }
+}

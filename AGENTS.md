@@ -107,6 +107,7 @@ new minor version (0.x).
 ## Building and testing
 
 ```
+npm run clean                                 # removes the crate's and each spike's target dirs
 cargo test                                    # the library, every store feature on
 cargo clippy --all-targets
 cargo test --no-default-features              # the engine and the classes alone
