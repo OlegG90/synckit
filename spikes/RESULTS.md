@@ -84,6 +84,41 @@ itself**. Nothing found blocks it; three things have to be done around it: the T
 - OpenDAL's HTTP transport is a public trait (`HttpTransport`). A transport over ureq would drop reqwest
   and most of the size; worth it only if the +1.2 MB or the second HTTP stack becomes a problem.
 
+## OpenDAL 0.60.0: conditional WebDAV writes (`cond60`, 22.12.2026)
+
+OpenDAL 0.60.0 adds the conditional writes 0.59.5 refused: `write_with_if_match`,
+`write_with_if_none_match`, `write_with_if_not_exists`, `delete_with_if_match`. The probe's `cond60`
+mode asks the same questions SyncKit's own `PUT`/`DELETE` answer today, against a local dav-server
+(0.12) and raw fake servers for what dav-server cannot stage. The probe now builds on 0.60.0;
+`Capability`'s fields became methods, which SyncKit does not read.
+
+- **The conditional core works on dav-server:** a current-tag `if_match` write is accepted, a stale
+  one, `if_not_exists` and `if_none_match(*)` on an existing file are `ConditionNotMatch` and the
+  content is unchanged. A stale-tag conditional delete is refused and the file stays; the current
+  tag deletes it. A write into a folder nobody made (`deep/nested/file.txt`) succeeds as it stands,
+  so the make-parents-and-retry path is not needed against this server.
+- **A refusal sent without reading the body** (412 from the headers alone, connection closed) comes
+  back as `ConditionNotMatch`, not as a lost connection.
+- **401** now arrives as `PermissionDenied` (0.59.5: `Unexpected`); the message still carries
+  `status: 401`, so the sorting in `webdav.rs` keeps working.
+- **A weak tag does not match:** `W/"…"` of the current tag gets a 412 from dav-server, as upstream's
+  own server table says. Apache's weak-ETag settle in SyncKit is still needed; OpenDAL does not
+  replace it.
+
+**One case blocks delegating the delete to OpenDAL.** Under a 302 redirect whose target answers 204,
+a conditional-less delete returned `Ok` — nothing was deleted, yet it counted as done. That is the
+case spec §8 and PR #70 rule out for SyncKit's own client (a redirected write never counts as done).
+The same delete under a 302 to a 200 or a 207 target failed, and a write under a 302 failed in every
+variant tried (200 text, 204, Multistatus) — no false success, but as an `Unexpected` with a parse
+error rather than a named redirect. A cross-origin 302 is followed (as a GET, without the body);
+it never counted as done in these runs, but following it at all is against §8.
+
+So the verdict of 29.11.2026 stands, narrowed: the conditional `PUT` may be delegable (minus
+`put_once`, the condition header and the missing-folder retry), while SyncKit keeps its own
+`DELETE`, its redirect rules and its weak-tag settle. Not run here: a real NAS (Apache `mod_dav`
+weak ETags and concurrent `If-None-Match: *`, per upstream's table) and a 307/308 redirect to a real
+file. Both belong before any delegation.
+
 ## What the spike does not answer
 
 - The NAS over Tailscale, and https with a real or pinned certificate.
