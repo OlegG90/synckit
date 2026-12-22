@@ -74,10 +74,9 @@ impl WebDav {
         Ok(WebDav { op, base: format!("{endpoint}{}", percent_encode_path(&root)), auth })
     }
 
-    /// The URL of a file under the folder, each part escaped.
+    /// The URL of a file under the folder, escaped as OpenDAL does it.
     fn url_of(&self, path: &str) -> String {
-        let escaped: Vec<String> = path.split('/').map(|part| url::form_urlencoded::byte_serialize(part.as_bytes()).collect::<String>().replace('+', "%20")).collect();
-        format!("{}{}", self.base, escaped.join("/"))
+        format!("{}{}", self.base, percent_encode_path(path))
     }
 
     /// A request of SyncKit's own, with the login.
@@ -395,20 +394,22 @@ mod tests {
             // Not UTF-8 once unescaped: taken as it is typed.
             ("a%FF", "a%FF"),
         ];
+        let file = "Книга ~(1)+5%.json";
         for (typed, name) in folders {
             for there in [true, false] {
+                let case = format!("{typed}, there: {there}");
                 let (dir, address) = serve();
                 let folder = dir.path().join("sync").join(name);
                 if there {
                     std::fs::create_dir_all(&folder).unwrap();
                 }
                 let store = store(&format!("{address}/{typed}"));
-                let written = store.put("a.json", b"{}", Precondition::IfAbsent).unwrap();
-                assert!(folder.join("a.json").is_file(), "{typed}, there: {there}");
-                assert_eq!(store.list("").unwrap()[0].name, "a.json", "{typed}, there: {there}");
-                assert_eq!(store.get("a.json"), Ok((b"{}".to_vec(), written.clone())), "{typed}, there: {there}");
-                store.delete("a.json", Precondition::IfMatch(written)).unwrap();
-                assert_eq!(std::fs::read_dir(dir.path().join("sync")).unwrap().count(), 1, "{typed}, there: {there}: no second folder");
+                let written = store.put(file, b"{}", Precondition::IfAbsent).unwrap();
+                assert!(folder.join(file).is_file(), "{case}");
+                assert_eq!(store.list("").unwrap()[0].name, file, "{case}");
+                assert_eq!(store.get(file), Ok((b"{}".to_vec(), written.clone())), "{case}");
+                store.delete(file, Precondition::IfMatch(written)).unwrap();
+                assert_eq!(std::fs::read_dir(dir.path().join("sync")).unwrap().count(), 1, "{case}: no second folder");
             }
         }
     }
