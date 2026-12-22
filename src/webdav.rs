@@ -13,7 +13,7 @@ use crate::http;
 use crate::runtime::run;
 use crate::secret::Secret;
 use crate::store::{self, sha256_hex, Caps, Conditional, Entry, Precondition, Quota, Revision, Store};
-use opendal::raw::percent_decode_path;
+use opendal::raw::{normalize_root, percent_decode_path, percent_encode_path};
 use opendal::{services, Operator};
 use std::time::Duration;
 
@@ -59,10 +59,11 @@ impl WebDav {
         if !url.username().is_empty() || url.password().is_some() {
             return Err("The WebDAV address can't carry a user name or password: give them in their own fields.".into());
         }
-        let root = format!("{}/", url.path().trim_end_matches('/'));
+        // OpenDAL takes the folder's path unescaped and escapes it itself. SyncKit's
+        // own requests escape the same path the same way, so both reach one folder.
+        let root = normalize_root(&percent_decode_path(url.path()));
         let endpoint = url[..url::Position::BeforePath].to_string();
-        // OpenDAL escapes the folder's path itself; the URL's is escaped already.
-        let mut builder = services::Webdav::default().endpoint(&endpoint).root(&percent_decode_path(&root));
+        let mut builder = services::Webdav::default().endpoint(&endpoint).root(&root);
         let auth = if config.user.is_empty() {
             None
         } else {
@@ -70,7 +71,7 @@ impl WebDav {
             Some(http::basic(&config.user, config.password.expose()))
         };
         let op = dal::limited(Operator::new(builder).map_err(|e| e.to_string())?);
-        Ok(WebDav { op, base: format!("{endpoint}{root}"), auth })
+        Ok(WebDav { op, base: format!("{endpoint}{}", percent_encode_path(&root)), auth })
     }
 
     /// The URL of a file under the folder, each part escaped.
@@ -383,7 +384,18 @@ mod tests {
 
     #[test]
     fn a_folder_whose_name_is_escaped_in_a_url_is_one_folder() {
-        for (typed, name) in [("My Sync", "My Sync"), ("My%20Sync", "My Sync"), ("Синхро", "Синхро"), ("a+b & 5%25", "a+b & 5%")] {
+        let folders = [
+            ("My Sync", "My Sync"),
+            ("My%20Sync", "My Sync"),
+            ("Синхро", "Синхро"),
+            ("a+b@c & 5%25", "a+b@c & 5%"),
+            ("5%", "5%"),
+            ("a//b", "a/b"),
+            ("a%2Fb", "a/b"),
+            // Not UTF-8 once unescaped: taken as it is typed.
+            ("a%FF", "a%FF"),
+        ];
+        for (typed, name) in folders {
             for there in [true, false] {
                 let (dir, address) = serve();
                 let folder = dir.path().join("sync").join(name);
@@ -396,7 +408,7 @@ mod tests {
                 assert_eq!(store.list("").unwrap()[0].name, "a.json", "{typed}, there: {there}");
                 assert_eq!(store.get("a.json"), Ok((b"{}".to_vec(), written.clone())), "{typed}, there: {there}");
                 store.delete("a.json", Precondition::IfMatch(written)).unwrap();
-                assert_eq!(std::fs::read_dir(dir.path().join("sync")).unwrap().count(), 1, "{typed}: no second folder");
+                assert_eq!(std::fs::read_dir(dir.path().join("sync")).unwrap().count(), 1, "{typed}, there: {there}: no second folder");
             }
         }
     }
