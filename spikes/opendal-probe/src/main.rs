@@ -1,5 +1,6 @@
 //! Spike: does Apache OpenDAL fit as SyncKit's store layer?
 //!
+//! `opendal-probe cond60`             — 0.60's conditional WebDAV writes/deletes, redirects, refusals
 //! `opendal-probe webdav-local`       — an in-process WebDAV server (dav-server) on 127.0.0.1
 //! `opendal-probe webdav <url>`       — a real WebDAV server; SYNCKIT_DAV_USER / SYNCKIT_DAV_PASS
 //! `opendal-probe fs <dir>`           — a folder, e.g. a UNC path to a NAS share
@@ -20,6 +21,7 @@ async fn main() {
         Some("webdav-local") => webdav_local().await,
         Some("webdav") if args.len() > 2 => webdav(&args[2]).await,
         Some("fs") if args.len() > 2 => fs(&args[2]).await,
+        Some("cond60") => cond60().await,
         _ => {
             eprintln!("usage: opendal-probe webdav-local | webdav <url> | fs <dir>");
             std::process::exit(2);
@@ -249,14 +251,14 @@ fn print_caps(op: &Operator) {
     println!(
         "capabilities: write_with_if_match={} write_with_if_none_match={} write_with_if_not_exists={} \
          delete={} list={} stat={} read_with_if_match={} rename={}",
-        c.write_with_if_match,
-        c.write_with_if_none_match,
-        c.write_with_if_not_exists,
-        c.delete,
-        c.list,
-        c.stat,
-        c.read_with_if_match,
-        c.rename,
+        c.write_with_if_match(),
+        c.write_with_if_none_match(),
+        c.write_with_if_not_exists(),
+        c.delete(),
+        c.list(),
+        c.stat(),
+        c.read_with_if_match(),
+        c.rename(),
     );
 }
 
@@ -303,5 +305,113 @@ async fn conditional_suite(op: &Operator) -> Result<(), String> {
 
     op.delete("a.txt").await.map_err(|e| format!("delete: {e}"))?;
     println!("delete: ok");
+    Ok(())
+}
+
+// ---------------------------------------------------------------- cond60
+
+fn show<T: std::fmt::Debug>(label: &str, r: opendal::Result<T>) {
+    match r {
+        Ok(v) => println!("{label}: Ok({v:?})"),
+        Err(e) => println!("{label}: Err kind={:?} message={}", e.kind(), e.to_string().lines().next().unwrap_or("")),
+    }
+}
+
+/// A raw one-answer-per-connection HTTP server for the cases dav-server cannot stage:
+/// redirects, and a refusal sent back without reading the request body.
+fn serve_raw(read_body: bool, handler: impl Fn(&str, &[(String, String)], &[u8]) -> String + Send + 'static) -> String {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let handler = &handler;
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            if reader.read_line(&mut line).is_err() { continue; }
+            let mut headers = Vec::new();
+            let mut h = String::new();
+            while reader.read_line(&mut h).map_or(0, |n| n) > 2 {
+                if let Some((k, v)) = h.split_once(':') { headers.push((k.trim().to_ascii_lowercase(), v.trim().to_string())); }
+                h.clear();
+            }
+            let mut body = Vec::new();
+            if read_body {
+                let len: usize = headers.iter().find(|(k, _)| k == "content-length").and_then(|(_, v)| v.parse().ok()).unwrap_or(0);
+                body = vec![0; len];
+                let _ = reader.read_exact(&mut body);
+            }
+            let _ = (&stream).write_all(handler(&line, &headers, &body).as_bytes());
+        }
+    });
+    format!("http://{addr}")
+}
+
+async fn cond60() -> Result<(), String> {
+    // 1) A real dav-server through OpenDAL 0.60.
+    let dir = std::env::temp_dir().join(run_id());
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let url = serve_dav(dir.clone()).await?;
+    let root = format!("/{}/", run_id());
+    let op = Operator::new(services::Webdav::default().endpoint(&url).root(&root)).map_err(|e| e.to_string())?;
+    print_caps(&op);
+    conditional_suite(&op).await?;
+
+    // Conditional delete: a stale tag must refuse and keep the file; the current tag must delete.
+    op.write("del.txt", "data").await.map_err(|e| e.to_string())?;
+    let tag = op.stat("del.txt").await.map_err(|e| e.to_string())?.etag().map(str::to_owned).unwrap_or_default();
+    show("delete if_match(stale)", op.delete_with("del.txt").if_match("\"stale-etag\"").await);
+    show("  file still there?", op.stat("del.txt").await.map(|m| m.content_length()));
+    show("delete if_match(current)", op.delete_with("del.txt").if_match(&tag).await);
+    show("  file gone?", op.stat("del.txt").await.map(|m| m.content_length()));
+
+    // if_not_exists on a missing file, twice.
+    show("write if_not_exists(new)", op.write_with("new.txt", "a").if_not_exists(true).await.map(|_| ()));
+    show("write if_not_exists(again)", op.write_with("new.txt", "b").if_not_exists(true).await.map(|_| ()));
+    show("  content", op.read("new.txt").await.map(|b| String::from_utf8_lossy(&b.to_vec()).into_owned()));
+
+    // A write into a folder nobody made.
+    show("write deep/nested/file.txt (no create_dir)", op.write_with("deep/nested/file.txt", "x").if_not_exists(true).await.map(|_| ()));
+    show("  read back", op.read("deep/nested/file.txt").await.map(|b| String::from_utf8_lossy(&b.to_vec()).into_owned()));
+
+    // A weak form of the current tag, as Apache hands out for a fresh file.
+    op.write("weak.txt", "one").await.map_err(|e| e.to_string())?;
+    let tag = op.stat("weak.txt").await.map_err(|e| e.to_string())?.etag().map(str::to_owned).unwrap_or_default();
+    let weak = format!("W/{tag}");
+    show(&format!("write if_match({weak})"), op.write_with("weak.txt", "two").if_match(&weak).await.map(|_| ()));
+    show("  content after weak-tag write", op.read("weak.txt").await.map(|b| String::from_utf8_lossy(&b.to_vec()).into_owned()));
+
+    // 2) Redirects: a same-origin 302 and a cross-origin 302, for PUT and DELETE.
+    //    The target answers 204, so a follow that turns PUT/DELETE into a GET looks like success.
+    let elsewhere = serve_raw(true, |_, _, _| "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nmoved".into());
+    for (label, loc) in [("same-origin", "/moved/file.txt".to_string()), ("cross-origin", format!("{elsewhere}/moved/file.txt"))] {
+        let loc2 = loc.clone();
+        let redir = serve_raw(true, move |line, _, _| {
+            if line.contains("/moved/") {
+                "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n".into()
+            } else {
+                format!("HTTP/1.1 302 Found\r\nLocation: {loc2}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            }
+        });
+        let rop = Operator::new(services::Webdav::default().endpoint(&redir).root("/sync/")).map_err(|e| e.to_string())?;
+        show(&format!("write under a 302 to {label}"), rop.write_with("file.txt", "x").if_not_exists(true).await.map(|_| ()));
+        show(&format!("delete under a 302 to {label}"), rop.delete("file.txt").await.map(|_| ()));
+    }
+
+    // 3) A server that refuses from the headers alone and closes without reading the body:
+    //    must surface as ConditionNotMatch, not as a lost connection.
+    let refusing = serve_raw(false, |line, _, _| {
+        let _ = line;
+        "HTTP/1.1 412 Precondition Failed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into()
+    });
+    let fop = Operator::new(services::Webdav::default().endpoint(&refusing).root("/sync/")).map_err(|e| e.to_string())?;
+    show("write refused unread (412, close)", fop.write_with("file.txt", "0123456789").if_match("\"x\"").await.map(|_| ()));
+
+    // 4) A 401 answer: what kind/message OpenDAL gives (SyncKit's dal.rs looks for "status: 401" in the text).
+    let unauth = serve_raw(true, |_, _, _| "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into());
+    let uop = Operator::new(services::Webdav::default().endpoint(&unauth).root("/sync/")).map_err(|e| e.to_string())?;
+    show("stat under a 401", uop.stat("file.txt").await.map(|m| m.content_length()));
+
+    let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }
