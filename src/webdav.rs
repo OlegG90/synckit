@@ -1,7 +1,7 @@
 //! A WebDAV server as a store (spec §4.2, §4.5): OpenDAL reads and lists;
 //! SyncKit sends the `PUT` and the `DELETE` itself, as OpenDAL's webdav service
-//! refuses conditional writes while the server enforces them, and takes a
-//! redirected delete for one done.
+//! can take a redirected delete for one done, and SyncKit follows a redirect
+//! only where the write is repeated whole (spec §8).
 //!
 //! Apache hands out a weak ETag for a file under a second old, and `If-Match`
 //! compares strongly, so a weak tag is never written against as it is: the
@@ -13,6 +13,7 @@ use crate::http;
 use crate::runtime::run;
 use crate::secret::Secret;
 use crate::store::{self, sha256_hex, Caps, Conditional, Entry, Precondition, Quota, Revision, Store};
+use opendal::raw::percent_decode_path;
 use opendal::{services, Operator};
 use std::time::Duration;
 
@@ -60,7 +61,8 @@ impl WebDav {
         }
         let root = format!("{}/", url.path().trim_end_matches('/'));
         let endpoint = url[..url::Position::BeforePath].to_string();
-        let mut builder = services::Webdav::default().endpoint(&endpoint).root(&root);
+        // OpenDAL escapes the folder's path itself; the URL's is escaped already.
+        let mut builder = services::Webdav::default().endpoint(&endpoint).root(&percent_decode_path(&root));
         let auth = if config.user.is_empty() {
             None
         } else {
@@ -90,8 +92,8 @@ impl WebDav {
     /// do this, a 401 a login turned down.
     fn error(what: &str) -> impl Fn(opendal::Error) -> StoreError + '_ {
         move |e| {
-            // OpenDAL gives a 401 as an unexpected answer; its status is only
-            // in the response it keeps in the error's context.
+            // OpenDAL gives a 401 the same kind as a 403; its status is only in
+            // the response it keeps in the error's context.
             let turned_down = e.to_string().contains("status: 401");
             let failed = dal::error(e, "WebDAV", what, Kind::Forbidden);
             match turned_down {
@@ -377,6 +379,26 @@ mod tests {
         assert_eq!(store.get("missing.json").unwrap_err().kind, Kind::NotFound);
         store.delete("positions-pc.json", Precondition::None).unwrap();
         assert_eq!(store.get("positions-pc.json").unwrap_err().kind, Kind::NotFound);
+    }
+
+    #[test]
+    fn a_folder_whose_name_is_escaped_in_a_url_is_one_folder() {
+        for (typed, name) in [("My Sync", "My Sync"), ("My%20Sync", "My Sync"), ("Синхро", "Синхро"), ("a+b & 5%25", "a+b & 5%")] {
+            for there in [true, false] {
+                let (dir, address) = serve();
+                let folder = dir.path().join("sync").join(name);
+                if there {
+                    std::fs::create_dir_all(&folder).unwrap();
+                }
+                let store = store(&format!("{address}/{typed}"));
+                let written = store.put("a.json", b"{}", Precondition::IfAbsent).unwrap();
+                assert!(folder.join("a.json").is_file(), "{typed}, there: {there}");
+                assert_eq!(store.list("").unwrap()[0].name, "a.json", "{typed}, there: {there}");
+                assert_eq!(store.get("a.json"), Ok((b"{}".to_vec(), written.clone())), "{typed}, there: {there}");
+                store.delete("a.json", Precondition::IfMatch(written)).unwrap();
+                assert_eq!(std::fs::read_dir(dir.path().join("sync")).unwrap().count(), 1, "{typed}: no second folder");
+            }
+        }
     }
 
     #[test]
