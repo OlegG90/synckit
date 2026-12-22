@@ -1,7 +1,7 @@
 //! A WebDAV server as a store (spec §4.2, §4.5): OpenDAL reads and lists;
 //! SyncKit sends the `PUT` and the `DELETE` itself, as OpenDAL's webdav service
-//! refuses conditional writes while the server enforces them, and takes a
-//! redirected delete for one done.
+//! can take a redirected delete for one done, and SyncKit follows a redirect
+//! only where the write is repeated whole (spec §8).
 //!
 //! Apache hands out a weak ETag for a file under a second old, and `If-Match`
 //! compares strongly, so a weak tag is never written against as it is: the
@@ -13,6 +13,7 @@ use crate::http;
 use crate::runtime::run;
 use crate::secret::Secret;
 use crate::store::{self, sha256_hex, Caps, Conditional, Entry, Precondition, Quota, Revision, Store};
+use opendal::raw::{normalize_root, percent_decode_path, percent_encode_path};
 use opendal::{services, Operator};
 use std::time::Duration;
 
@@ -58,7 +59,9 @@ impl WebDav {
         if !url.username().is_empty() || url.password().is_some() {
             return Err("The WebDAV address can't carry a user name or password: give them in their own fields.".into());
         }
-        let root = format!("{}/", url.path().trim_end_matches('/'));
+        // OpenDAL takes the folder's path unescaped and escapes it itself. SyncKit's
+        // own requests escape the same path the same way, so both reach one folder.
+        let root = normalize_root(&percent_decode_path(url.path()));
         let endpoint = url[..url::Position::BeforePath].to_string();
         let mut builder = services::Webdav::default().endpoint(&endpoint).root(&root);
         let auth = if config.user.is_empty() {
@@ -68,13 +71,12 @@ impl WebDav {
             Some(http::basic(&config.user, config.password.expose()))
         };
         let op = dal::limited(Operator::new(builder).map_err(|e| e.to_string())?);
-        Ok(WebDav { op, base: format!("{endpoint}{root}"), auth })
+        Ok(WebDav { op, base: format!("{endpoint}{}", percent_encode_path(&root)), auth })
     }
 
-    /// The URL of a file under the folder, each part escaped.
+    /// The URL of a file under the folder, escaped as OpenDAL does it.
     fn url_of(&self, path: &str) -> String {
-        let escaped: Vec<String> = path.split('/').map(|part| url::form_urlencoded::byte_serialize(part.as_bytes()).collect::<String>().replace('+', "%20")).collect();
-        format!("{}{}", self.base, escaped.join("/"))
+        format!("{}{}", self.base, percent_encode_path(path))
     }
 
     /// A request of SyncKit's own, with the login.
@@ -90,8 +92,8 @@ impl WebDav {
     /// do this, a 401 a login turned down.
     fn error(what: &str) -> impl Fn(opendal::Error) -> StoreError + '_ {
         move |e| {
-            // OpenDAL gives a 401 as an unexpected answer; its status is only
-            // in the response it keeps in the error's context.
+            // OpenDAL gives a 401 the same kind as a 403; its status is only in
+            // the response it keeps in the error's context.
             let turned_down = e.to_string().contains("status: 401");
             let failed = dal::error(e, "WebDAV", what, Kind::Forbidden);
             match turned_down {
@@ -377,6 +379,39 @@ mod tests {
         assert_eq!(store.get("missing.json").unwrap_err().kind, Kind::NotFound);
         store.delete("positions-pc.json", Precondition::None).unwrap();
         assert_eq!(store.get("positions-pc.json").unwrap_err().kind, Kind::NotFound);
+    }
+
+    #[test]
+    fn a_folder_whose_name_is_escaped_in_a_url_is_one_folder() {
+        let folders = [
+            ("My Sync", "My Sync"),
+            ("My%20Sync", "My Sync"),
+            ("Синхро", "Синхро"),
+            ("a+b@c & 5%25", "a+b@c & 5%"),
+            ("5%", "5%"),
+            ("a//b", "a/b"),
+            ("a%2Fb", "a/b"),
+            // Not UTF-8 once unescaped: taken as it is typed.
+            ("a%FF", "a%FF"),
+        ];
+        let file = "Книга ~(1)+5%.json";
+        for (typed, name) in folders {
+            for there in [true, false] {
+                let case = format!("{typed}, there: {there}");
+                let (dir, address) = serve();
+                let folder = dir.path().join("sync").join(name);
+                if there {
+                    std::fs::create_dir_all(&folder).unwrap();
+                }
+                let store = store(&format!("{address}/{typed}"));
+                let written = store.put(file, b"{}", Precondition::IfAbsent).unwrap();
+                assert!(folder.join(file).is_file(), "{case}");
+                assert_eq!(store.list("").unwrap()[0].name, file, "{case}");
+                assert_eq!(store.get(file), Ok((b"{}".to_vec(), written.clone())), "{case}");
+                store.delete(file, Precondition::IfMatch(written)).unwrap();
+                assert_eq!(std::fs::read_dir(dir.path().join("sync")).unwrap().count(), 1, "{case}: no second folder");
+            }
+        }
     }
 
     #[test]
