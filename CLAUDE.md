@@ -25,6 +25,7 @@ The maintainer keeps the project's notes in Ukrainian in the Obsidian vault `myV
 `ArchResearch` umbrella):
 
 - `SyncKit.md` is the overview and the **decisions log** (date, decision, why).
+- `Board/` holds the tickets (*Workflow*, step 0).
 - `SyncKit — концепція модуля.md` is the concept in Ukrainian, with the spike results and the adoption
   plan; where it and `docs/spec.md` differ, the spec is right.
 - `Синхронізація в PswManager, Book Reader і SyncServer.md` is the comparison that started the project.

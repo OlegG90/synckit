@@ -1,0 +1,32 @@
+# Checks the library's crates against the RustSec database on every pull request
+# against main and every push to it, and weekly, so a newly published advisory
+# shows up without a change here. The spikes' lock files are not checked here:
+# they are throwaway probes, and Dependabot's alerts cover them.
+name: Audit
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  schedule:
+    - cron: '0 6 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: audit-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  audit:
+    name: Audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+      - run: cargo audit

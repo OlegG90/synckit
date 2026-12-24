@@ -1,6 +1,7 @@
 # Builds and tests the library on every pull request against main and on every
 # push to main (a merged pull request), as spec §9 asks: Windows x64 and ARM64
-# build and test, an Android arm64 build, clippy and cargo audit.
+# build and test, an Android arm64 build, clippy and `npm run clean`.
+# `cargo audit` is in audit.yml.
 name: CI
 
 on:
@@ -85,12 +86,19 @@ jobs:
           export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$bin/aarch64-linux-android24-clang"
           cargo build --target aarch64-linux-android
 
-  audit:
-    name: Audit
+  # Every crate in the repository gets a target dir, so one that `scripts/clean.mjs`
+  # does not list yet fails here.
+  clean:
+    name: Clean
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-audit
-      - run: cargo audit
+      - name: Clean removes every target dir and nothing else
+        run: |
+          crates=$(git ls-files 'Cargo.toml' '*/Cargo.toml' | xargs -n1 dirname)
+          for crate in $crates; do mkdir -p "$crate/target" && touch "$crate/target/built"; done
+          npm run clean
+          for crate in $crates; do
+            if [ -e "$crate/target" ]; then echo "clean left $crate/target" >&2; exit 1; fi
+          done
+          test -z "$(git status --porcelain --ignored)"

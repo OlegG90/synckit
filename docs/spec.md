@@ -610,9 +610,9 @@ Built so far: the fake store is `src/fake.rs` (a fault answers the next call of 
 right after a listing), and the classes' matrix runs against it (`classes::matrix`), with the engine's
 offline-and-back case. The property tests draw records from fixed seeds, so a failure names the seed that
 shows it. CI is `.github/workflows/ci.yml`, on every pull request against `main` and every push to it;
-`cargo clippy` fails on a warning. Class A's tests (`file::tests`) meet the matrix's cases only it reaches:
-another device's write between decision and upload, and a weak tag right after a write. Not built yet: the
-compatibility fixtures.
+`cargo clippy` fails on a warning. `cargo audit` is in `audit.yml`, which also runs weekly. Class A's tests
+(`file::tests`) meet the matrix's cases only it reaches: another device's write between decision and upload,
+and a weak tag right after a write. Not built yet: the compatibility fixtures.
 
 ## 10. Open questions
 
