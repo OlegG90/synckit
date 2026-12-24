@@ -22,7 +22,8 @@ the spec relies on, with results in [spikes/RESULTS.md](spikes/RESULTS.md).
 | `src/engine.rs`, `classes.rs`, `file.rs`, `lock.rs` | The background engine; the data classes' files and merge rules (B, C, D in `classes.rs`, A in `file.rs`); work on shared state that must not overlap (`lock.rs`) |
 | `src/platform.rs`, `runtime.rs`, `secret.rs` | What the app gives (credentials, network, browser), the async runtime, secrets |
 | `src/fake.rs` | A store in memory with faults on demand, for tests |
-| `.github/workflows/ci.yml` | CI: Windows x64 and ARM64 tests, clippy, an Android build, `cargo audit` |
+| `.github/workflows/ci.yml` | CI: Windows x64 and ARM64 tests, clippy, an Android build, `npm run clean` |
+| `.github/workflows/audit.yml` | `cargo audit`, also weekly |
 | `spikes/opendal-probe` | Probes a store: `webdav-local`, `webdav <url>`, `fs <dir>` |
 | `spikes/size-probe` | What OpenDAL adds to a release binary |
 | `spikes/android-check` | `cargo check` of OpenDAL for `aarch64-linux-android` without the NDK |
@@ -82,6 +83,10 @@ which version, and when they move is not tracked or weighed here.
 
 Every change goes through a branch and a pull request; nothing is committed to `main` directly.
 
+0. **Record first, then do.** The task has a ticket on the board before the first edit: `todo`, with a
+   description and acceptance criteria. Set it to `progress` before starting. No ticket, no work; a small
+   fix needs one line. Work found on the way gets a ticket of its own. An issue gets a ticket that links to
+   it: the issue is the request, the ticket is where the work stands.
 1. **Sync:** `git fetch`, switch to `main`, `git pull --ff-only`. Uncommitted changes in the checkout:
    stop and ask; never stash or discard them silently.
 2. **Branch** from the updated `main`: `feat/…`, `fix/…`, `docs/…`, `spike/…`, `chore/…`, `ci/…`.
@@ -94,15 +99,24 @@ Every change goes through a branch and a pull request; nothing is committed to `
    (or "nothing").
 7. **Merging is the maintainer's call.** Before anything that depends on a merge (a tag, deleting a
    branch), check that `gh pr view <n> --json state` says `MERGED`. After the merge: sync `main` and
-   delete the branch, locally and on GitHub.
+   delete the branch, locally and on GitHub, and set the ticket to `done`.
+
+The checks must be green before a merge; a red one is fixed, not bypassed. Dependabot's pull requests need
+no ticket unless they need changes in the code.
 
 Spike branches (`spike/…`) hold throwaway probes: steps 4–5 are skipped for them, and the PR says so.
+
+### Board
+
+The tickets are in the maintainer's vault, in Ukrainian: `40 Проєкти/ArchResearch/SyncKit/Board`. They track
+the work; behaviour is in the spec. Without access to the vault, say in the pull request which ticket it
+needs.
 
 ## Versions
 
 SyncKit is used by git tag (`synckit = { git = "https://github.com/OlegG90/synckit", tag =
-"vX.Y.Z" }`). Tags are cut from `main` only, after the merge. A breaking change to the API comes with a
-new minor version (0.x).
+"vX.Y.Z" }`). Tags are cut from `main` only, after the merge, and when the maintainer asks. A breaking
+change to the API comes with a new minor version (0.x).
 
 ## Building and testing
 
