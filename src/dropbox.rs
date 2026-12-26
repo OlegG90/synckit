@@ -10,6 +10,7 @@ use crate::platform::Platform;
 use crate::store::{self, Caps, Conditional, Entry, Precondition, Quota, Revision, Store};
 use serde_json::{json, Value};
 use std::sync::Arc;
+use std::time::SystemTime;
 
 const LABEL: &str = "Dropbox";
 const API: &str = "https://api.dropboxapi.com/2";
@@ -64,6 +65,17 @@ impl Dropbox {
             }
             http::send_file("POST", &url, &headers, upload.unwrap_or_default())
         })
+    }
+
+    /// A file's metadata; `None` when there is no such file (a folder by that
+    /// name is none either).
+    fn metadata(&self, path: &str) -> Result<Option<Value>, StoreError> {
+        let reply = self.rpc("files/get_metadata", json!({ "path": path_of(path) }))?;
+        match reply.status {
+            200 => Ok(Some(cloud::json(&reply.body, "Dropbox file")?).filter(|metadata| metadata[".tag"] == "file")),
+            _ if not_found(&reply) => Ok(None),
+            _ => self.login.settle(Err(http::from_reply("Dropbox file", &reply))),
+        }
     }
 }
 
@@ -205,19 +217,12 @@ impl Store for Dropbox {
     }
 
     fn revision(&self, path: &str) -> Result<Option<Revision>, StoreError> {
-        let reply = self.rpc("files/get_metadata", json!({ "path": path_of(path) }))?;
-        match reply.status {
-            200 => {
-                let metadata = cloud::json(&reply.body, "Dropbox file")?;
-                // A folder by that name is no file.
-                match metadata[".tag"] == "file" {
-                    true => rev_of(&metadata).map(Some),
-                    false => Ok(None),
-                }
-            }
-            _ if not_found(&reply) => Ok(None),
-            _ => self.login.settle(Err(http::from_reply("Dropbox file", &reply))),
-        }
+        self.metadata(path)?.map(|metadata| rev_of(&metadata)).transpose()
+    }
+
+    /// When Dropbox got the file (`client_modified` is what the uploader says).
+    fn modified(&self, path: &str) -> Result<Option<SystemTime>, StoreError> {
+        Ok(self.metadata(path)?.and_then(|metadata| cloud::time_in(&metadata, "server_modified")))
     }
 
     fn quota(&self) -> Result<Option<Quota>, StoreError> {
@@ -335,5 +340,21 @@ mod tests {
         assert_eq!(refused.unwrap_err().kind, Kind::Changed);
         assert_eq!(log.lock().unwrap()[0].arg["parent_rev"], json!("a1"));
         assert_eq!(dropbox.revision("db.bin").unwrap(), Some(Revision::Strong("c3".into())));
+    }
+
+    #[test]
+    fn a_files_time_is_when_dropbox_got_it() {
+        let (dropbox, log) = fake_dropbox(|seen| match seen.arg["path"].as_str() {
+            Some("/db.bin") => (200, String::new(), r#"{".tag": "file", "rev": "c3", "client_modified": "2001-01-01T00:00:00Z", "server_modified": "2020-09-13T12:26:40Z"}"#.into()),
+            Some("/garbled") => (200, String::new(), r#"{".tag": "file", "rev": "c3", "server_modified": "yesterday"}"#.into()),
+            Some("/folder") => (200, String::new(), r#"{".tag": "folder"}"#.into()),
+            _ => (409, String::new(), r#"{"error_summary": "path/not_found/.."}"#.into()),
+        });
+        let time = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
+        assert_eq!(dropbox.modified("db.bin"), Ok(Some(time)));
+        for none in ["garbled", "folder", "missing"] {
+            assert_eq!(dropbox.modified(none), Ok(None), "{none}");
+        }
+        assert!(log.lock().unwrap().iter().all(|seen| seen.endpoint == "files/get_metadata"), "the file is not read");
     }
 }

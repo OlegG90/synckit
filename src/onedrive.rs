@@ -11,6 +11,7 @@ use crate::platform::Platform;
 use crate::store::{self, Caps, Conditional, Entry, Precondition, Quota, Revision, Store};
 use serde_json::Value;
 use std::sync::Arc;
+use std::time::SystemTime;
 
 const LABEL: &str = "OneDrive";
 
@@ -223,6 +224,13 @@ impl Store for OneDrive {
         self.item(path, REVISION_FIELDS)?.map(|item| etag_of(&item)).transpose()
     }
 
+    /// The item's own `lastModifiedDateTime` (the one in `fileSystemInfo` is
+    /// what a client says).
+    fn modified(&self, path: &str) -> Result<Option<SystemTime>, StoreError> {
+        let item = self.item(path, "?$select=id,lastModifiedDateTime,file")?;
+        Ok(item.and_then(|item| cloud::time_in(&item, "lastModifiedDateTime")))
+    }
+
     fn quota(&self) -> Result<Option<Quota>, StoreError> {
         let reply = self.login.send("GET", &format!("{}/me/drive?$select=quota", self.graph), None, &[])?;
         let reply = self.login.expect(reply, &[200], "OneDrive space")?;
@@ -324,6 +332,21 @@ mod tests {
         // A write under `If-Match` goes to the file found, by its id.
         assert_eq!((log[4].if_match.as_deref(), log[4].target.as_str()), (Some("e8"), "/me/drive/items/i1/content"));
         assert_eq!(log[5].method, "DELETE");
+    }
+
+    #[test]
+    fn a_files_time_is_onedrives_own() {
+        let (onedrive, _) = fake_onedrive(|seen| match seen.target.split(['/', '?']).find(|part| part.ends_with(".bin")) {
+            Some("db.bin") => (200, r#"{"file": {}, "fileSystemInfo": {"lastModifiedDateTime": "2001-01-01T00:00:00Z"}, "lastModifiedDateTime": "2020-09-13T12:26:40.5Z"}"#.into()),
+            Some("garbled.bin") => (200, r#"{"file": {}, "lastModifiedDateTime": "yesterday"}"#.into()),
+            Some("folder.bin") => (200, r#"{"folder": {}, "lastModifiedDateTime": "2020-09-13T12:26:40Z"}"#.into()),
+            _ => (404, "{}".into()),
+        });
+        let time = SystemTime::UNIX_EPOCH + std::time::Duration::from_millis(1_600_000_000_500);
+        assert_eq!(onedrive.modified("db.bin"), Ok(Some(time)));
+        for none in ["garbled.bin", "folder.bin", "missing.bin"] {
+            assert_eq!(onedrive.modified(none), Ok(None), "{none}");
+        }
     }
 
     #[test]

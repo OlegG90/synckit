@@ -5,6 +5,7 @@ use crate::error::{Kind, StoreError};
 use crate::store::{Caps, Conditional, Entry, Precondition, Quota, Revision, Store};
 use std::collections::BTreeMap;
 use std::sync::{Mutex, MutexGuard};
+use std::time::SystemTime;
 
 /// What a fault waits for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -25,6 +26,11 @@ pub struct FakeStore(Mutex<State>);
 struct State {
     /// Each file's bytes and revision.
     files: BTreeMap<String, (Vec<u8>, u64)>,
+    /// The younger files of a name that has several, as on Google Drive: no
+    /// read or write by name reaches them.
+    younger: BTreeMap<String, Vec<Vec<u8>>>,
+    /// When a file was last modified, where a test said so.
+    modified: BTreeMap<String, SystemTime>,
     faults: Vec<(Op, StoreError)>,
     /// Files the next listing names, as if another device deleted them
     /// right after it.
@@ -46,6 +52,7 @@ impl State {
     /// Stores bytes at a new revision.
     fn insert(&mut self, path: &str, bytes: &[u8]) -> u64 {
         self.revision += 1;
+        self.modified.remove(path);
         self.files.insert(path.to_string(), (bytes.to_vec(), self.revision));
         self.revision
     }
@@ -114,6 +121,21 @@ impl FakeStore {
         self.state().insert(path, bytes);
     }
 
+    /// An older file of the same name shows, as Google Drive allows: the name
+    /// means it from now, and the file there was is a younger one.
+    pub fn plant_older(&self, path: &str, bytes: &[u8]) {
+        let mut state = self.state();
+        if let Some((younger, _)) = state.files.remove(path) {
+            state.younger.entry(path.to_string()).or_default().insert(0, younger);
+        }
+        state.insert(path, bytes);
+    }
+
+    /// The store says the file was last modified then, until its next write.
+    pub fn set_modified(&self, path: &str, time: SystemTime) {
+        self.state().modified.insert(path.to_string(), time);
+    }
+
     /// The bytes of a file, if it is there.
     pub fn bytes(&self, path: &str) -> Option<Vec<u8>> {
         self.state().files.get(path).map(|(bytes, _)| bytes.clone())
@@ -163,6 +185,7 @@ impl Store for FakeStore {
             .collect();
         for path in std::mem::take(&mut state.vanish) {
             state.files.remove(&path);
+            state.younger.remove(&path);
         }
         Ok(entries)
     }
@@ -197,13 +220,33 @@ impl Store for FakeStore {
         let mut state = self.state();
         state.fault(Op::Delete)?;
         state.check(path, &when)?;
+        // A condition names one version only: the others are unseen.
+        if when != Precondition::None && state.younger.contains_key(path) {
+            return Err(StoreError::new(Kind::Changed, format!("The fake store holds several files named {path}")));
+        }
         state.files.remove(path);
+        state.younger.remove(path);
         state.writes.push(path.to_string());
         Ok(())
     }
 
     fn quota(&self) -> Result<Option<Quota>, StoreError> {
         Ok(None)
+    }
+
+    fn modified(&self, path: &str) -> Result<Option<SystemTime>, StoreError> {
+        let state = self.state();
+        Ok(state.modified.get(path).filter(|_| state.files.contains_key(path)).copied())
+    }
+
+    fn several(&self, path: &str) -> Result<bool, StoreError> {
+        Ok(self.state().younger.contains_key(path))
+    }
+
+    fn copies(&self, path: &str) -> Result<Vec<Vec<u8>>, StoreError> {
+        let state = self.state();
+        let younger = state.younger.get(path).into_iter().flatten().cloned();
+        Ok(state.files.get(path).map(|(bytes, _)| bytes.clone()).into_iter().chain(younger).collect())
     }
 }
 
@@ -225,5 +268,16 @@ mod tests {
         let names: Vec<String> = store.list("").unwrap().into_iter().map(|e| e.name).collect();
         assert_eq!(names, ["a"], "files in the folder only");
         assert_eq!(store.list("dir").unwrap()[0].name, "b");
+    }
+
+    #[test]
+    fn a_files_time_is_the_one_a_test_set() {
+        let store = FakeStore::new();
+        store.set_modified("a", SystemTime::UNIX_EPOCH);
+        assert_eq!(store.modified("a"), Ok(None), "no such file");
+        store.plant("a", b"1");
+        assert_eq!(store.modified("a"), Ok(None), "not said");
+        store.set_modified("a", SystemTime::UNIX_EPOCH);
+        assert_eq!(store.modified("a"), Ok(Some(SystemTime::UNIX_EPOCH)));
     }
 }

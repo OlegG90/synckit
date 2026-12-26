@@ -6,12 +6,13 @@
 //! writes, so a condition is checked right before the write.
 
 use crate::cloud::{self, Cloud, CloudSetup, Login};
-use crate::error::StoreError;
+use crate::error::{Kind, StoreError};
 use crate::http;
 use crate::oauth::{self, Provider};
 use crate::platform::Platform;
 use crate::store::{self, Caps, Conditional, Entry, Precondition, Quota, Revision, Store};
 use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
 
 const LABEL: &str = "Google Drive";
 const API: &str = "https://www.googleapis.com";
@@ -20,6 +21,8 @@ const APP_DATA_SCOPE: &str = "https://www.googleapis.com/auth/drive.appdata";
 /// Only the files and folders the app made.
 const APP_FILES_SCOPE: &str = "https://www.googleapis.com/auth/drive.file";
 const FOLDER_TYPE: &str = "application/vnd.google-apps.folder";
+/// The most files asked for in a page (as many as Drive gives).
+const PAGE: usize = 1000;
 
 /// Google as an OAuth provider: one scope, with a refresh token and the
 /// consent screen that hands one out.
@@ -127,6 +130,25 @@ impl GoogleDrive {
         cloud::json(&reply.body, "Google Drive list")
     }
 
+    /// What a search for `q` finds, oldest first, up to `limit`: `fields` of
+    /// each. Drive may fill a page only in part, or not at all, so the pages
+    /// are followed.
+    fn search_up_to(&self, q: &str, fields: &str, limit: usize) -> Result<Vec<serde_json::Value>, StoreError> {
+        let fields = format!("nextPageToken,files({fields})");
+        let mut found = Vec::new();
+        let mut page_token: Option<String> = None;
+        loop {
+            let mut page = self.search(q, &fields, limit.min(PAGE) as u32, page_token.as_deref())?;
+            if let Some(files) = page["files"].as_array_mut() {
+                found.append(files);
+            }
+            match page["nextPageToken"].as_str() {
+                Some(token) if found.len() < limit => page_token = Some(token.to_string()),
+                _ => return Ok(found),
+            }
+        }
+    }
+
     /// The app's folders found before, oldest first; none for the hidden
     /// folder, or before they were found.
     fn kept(&self) -> Vec<String> {
@@ -139,14 +161,31 @@ impl GoogleDrive {
     /// Looks the app's folders up and keeps them. There can be two: two
     /// devices that made the folder at once. Writes go to the oldest, and
     /// lookups cover them all, so a file written into another is still found.
+    ///
+    /// What is found replaces what was kept, so a trashed folder is forgotten
+    /// before anything is written into it; `find_files`, which only looks,
+    /// adds to it instead.
     fn find_folders(&self) -> Result<Vec<String>, StoreError> {
-        let Space::Folder { name, ids } = &self.space else {
+        let found = self.search_folders()?;
+        self.keep(&found);
+        Ok(found)
+    }
+
+    /// The app's folders as Drive's search shows them now, oldest first.
+    fn search_folders(&self) -> Result<Vec<String>, StoreError> {
+        let Space::Folder { name, .. } = &self.space else {
             return Ok(Vec::new());
         };
         let q = format!("name = {} and mimeType = '{FOLDER_TYPE}' and trashed = false", quoted(name));
-        let found = file_ids(&self.search(&q, "files(id)", 10, None)?);
-        *ids.lock().unwrap() = found.clone();
-        Ok(found)
+        let found = self.search_up_to(&q, "id", 10)?;
+        Ok(found.iter().filter_map(|folder| folder["id"].as_str()).map(str::to_string).collect())
+    }
+
+    /// Keeps the app's folders for the next lookups.
+    fn keep(&self, folders: &[String]) {
+        if let Space::Folder { ids, .. } = &self.space {
+            *ids.lock().unwrap() = folders.to_vec();
+        }
     }
 
     /// `q` narrowed to the store's files: in the hidden folder, or in the
@@ -167,35 +206,44 @@ impl GoogleDrive {
     /// name (two devices creating it at once); every device then picks the
     /// oldest, so they all keep reading and writing the same one.
     fn find_file(&self, name: &str) -> Result<Option<DriveFile>, StoreError> {
-        Ok(self.find_files(name, 1)?.into_iter().next())
-    }
-
-    /// The files with this name, oldest first, at most `limit`.
-    fn find_files(&self, name: &str, limit: u32) -> Result<Vec<DriveFile>, StoreError> {
+        let oldest = |folders: &[String]| Ok(self.files_named(folders, name, 1)?.into_iter().next());
         let kept = self.kept();
         if kept.is_empty() {
-            return self.files_named(&self.find_folders()?, name, limit);
+            return oldest(&self.find_folders()?);
         }
-        let found = self.files_named(&kept, name, limit)?;
-        if !found.is_empty() {
-            return Ok(found);
+        if let Some(file) = oldest(&kept)? {
+            return Ok(Some(file));
         }
         // The folders found before may have changed since (one trashed,
         // another device's made), so a miss looks them up again.
         let fresh = self.find_folders()?;
         match fresh == kept {
-            true => Ok(found),
-            false => self.files_named(&fresh, name, limit),
+            true => Ok(None),
+            false => oldest(&fresh),
         }
     }
 
-    fn files_named(&self, folders: &[String], name: &str, limit: u32) -> Result<Vec<DriveFile>, StoreError> {
+    /// The files with this name, oldest first, up to `limit`. The folders are
+    /// looked up again first: another file with the name may be in one that
+    /// appeared since. The ones kept before stay, as a search that lags may
+    /// not show them yet; in a trashed one nothing is found.
+    fn find_files(&self, name: &str, limit: usize) -> Result<Vec<DriveFile>, StoreError> {
+        let mut folders = self.search_folders()?;
+        for kept in self.kept() {
+            if !folders.contains(&kept) {
+                folders.push(kept);
+            }
+        }
+        self.keep(&folders);
+        self.files_named(&folders, name, limit)
+    }
+
+    /// The files with this name in these folders, oldest first, up to `limit`.
+    fn files_named(&self, folders: &[String], name: &str, limit: usize) -> Result<Vec<DriveFile>, StoreError> {
         let Some(q) = self.within(folders, &name_query(name)) else {
             return Ok(Vec::new());
         };
-        let page = self.search(&q, "files(id,headRevisionId)", limit, None)?;
-        let files = page["files"].as_array().into_iter().flatten();
-        Ok(files.filter_map(|file| Some(DriveFile { id: file["id"].as_str()?.to_string(), head: revision_of(file).ok() })).collect())
+        Ok(self.search_up_to(&q, "id,headRevisionId,modifiedTime", limit)?.iter().filter_map(DriveFile::from_metadata).collect())
     }
 
     /// A file's revision now, by its id; `None` when it is gone or trashed.
@@ -217,6 +265,16 @@ impl GoogleDrive {
         Ok(cloud::is_at(self.head(id)?, tag))
     }
 
+    /// A file's bytes, by its id, when it is at the revision `before` still
+    /// after the download, which does not say which revision it sent; `None`
+    /// when it moved.
+    fn download(&self, id: &str, before: Revision) -> Result<Option<(Vec<u8>, Revision)>, StoreError> {
+        let url = format!("{}?alt=media", self.file_url(id));
+        let reply = self.login.authorized(|bearer| http::send_file("GET", &url, &[("Authorization", bearer)], &[]))?;
+        let reply = self.login.expect(reply, &[200], "Google Drive download")?;
+        Ok((self.head(id)?.as_ref() == Some(&before)).then_some((reply.body, before)))
+    }
+
     /// Deletes a file by its id; one already gone is no failure.
     fn delete_id(&self, id: &str) -> Result<(), StoreError> {
         let reply = self.login.send("DELETE", &self.file_url(id), None, &[])?;
@@ -230,7 +288,7 @@ impl GoogleDrive {
     /// app's folders, made at the top of the Drive when there is none. Called
     /// right after a lookup by name, which looked the folders up as needed.
     fn parent(&self) -> Result<String, StoreError> {
-        let Space::Folder { name, ids } = &self.space else {
+        let Space::Folder { name, .. } = &self.space else {
             return Ok("appDataFolder".to_string());
         };
         if let Some(oldest) = self.kept().into_iter().next() {
@@ -251,17 +309,26 @@ impl GoogleDrive {
             }
             Some(oldest) => Ok(oldest),
             None => {
-                *ids.lock().unwrap() = vec![made.clone()];
+                self.keep(std::slice::from_ref(&made));
                 Ok(made)
             }
         }
     }
 }
 
-/// A file found by its name: its id and its revision, if Drive named it.
+/// A file found by its name: its id, and its revision and the time it was last
+/// modified, if Drive named them.
 struct DriveFile {
     id: String,
     head: Option<Revision>,
+    modified: Option<SystemTime>,
+}
+
+impl DriveFile {
+    /// The file a search's answer describes; `None` without an id.
+    fn from_metadata(file: &serde_json::Value) -> Option<DriveFile> {
+        Some(DriveFile { id: file["id"].as_str()?.to_string(), head: revision_of(file).ok(), modified: cloud::time_in(file, "modifiedTime") })
+    }
 }
 
 /// The revision in a file's metadata: its `headRevisionId`, which moves with
@@ -278,11 +345,6 @@ fn quoted(text: &str) -> String {
 /// The Drive search for one file name.
 fn name_query(name: &str) -> String {
     format!("name = {} and trashed = false", quoted(name))
-}
-
-/// The ids in a search's answer.
-fn file_ids(page: &serde_json::Value) -> Vec<String> {
-    page["files"].as_array().into_iter().flatten().filter_map(|file| file["id"].as_str()).map(str::to_string).collect()
 }
 
 /// The multipart body for creating or replacing a file: its metadata (the
@@ -324,38 +386,26 @@ impl Store for GoogleDrive {
         let Some(q) = self.within(&folders, "trashed = false") else {
             return Ok(Vec::new());
         };
-        let mut entries = Vec::new();
-        let mut page_token: Option<String> = None;
-        loop {
-            let page = self.search(&q, "nextPageToken,files(name,size)", 1000, page_token.as_deref())?;
-            for file in page["files"].as_array().into_iter().flatten() {
-                if let Some(name) = file["name"].as_str() {
-                    // Drive sends sizes as strings.
-                    let size = file["size"].as_str().and_then(|s| s.parse().ok()).unwrap_or(0);
-                    entries.push(Entry { name: name.to_string(), revision: None, size });
-                }
-            }
-            store::bounded(&entries, LABEL)?;
-            match page["nextPageToken"].as_str() {
-                Some(token) => page_token = Some(token.to_string()),
-                None => return Ok(entries),
-            }
-        }
+        let found = self.search_up_to(&q, "name,size", store::MAX_LISTING + 1)?;
+        let entry = |file: &serde_json::Value| {
+            // Drive sends sizes as strings.
+            let size = file["size"].as_str().and_then(|s| s.parse().ok()).unwrap_or(0);
+            Some(Entry { name: file["name"].as_str()?.to_string(), revision: None, size })
+        };
+        let entries: Vec<Entry> = found.iter().filter_map(entry).collect();
+        store::bounded(&entries, LABEL)?;
+        Ok(entries)
     }
 
-    /// The download does not say which revision it sent, so the revision is
-    /// read before it (with the lookup by name) and after it, and the
-    /// download made again if it moved.
+    /// The revision is read before the download (with the lookup by name) and
+    /// after it, and the download made again if it moved.
     fn get(&self, path: &str) -> Result<(Vec<u8>, Revision), StoreError> {
         cloud::steady(path, LABEL, || {
             let Some(file) = self.find_file(path)? else {
                 return Err(StoreError::not_found(format!("Google Drive has no {path}")));
             };
             let before = file.head.ok_or_else(|| StoreError::data("Google Drive named no revision of the file"))?;
-            let url = format!("{}?alt=media", self.file_url(&file.id));
-            let reply = self.login.authorized(|bearer| http::send_file("GET", &url, &[("Authorization", bearer)], &[]))?;
-            let reply = self.login.expect(reply, &[200], "Google Drive download")?;
-            Ok((self.head(&file.id)?.as_ref() == Some(&before)).then_some((reply.body, before)))
+            self.download(&file.id, before)
         })
     }
 
@@ -405,23 +455,52 @@ impl Store for GoogleDrive {
         Ok(revision)
     }
 
-    /// Two files may share a name (see `find_file`): every one goes, each
-    /// looked up once (a listing that lags must not loop). `IfMatch` checks
-    /// the oldest's revision first, as `put` does.
+    /// Several files may share a name (see `find_file`). Without a condition
+    /// every one goes, each looked up once (a listing that lags must not
+    /// loop), the youngest first: cut short, the oldest is still the file.
+    /// `IfMatch` checks the revision as `put` does, and names one version
+    /// only, so with several files it deletes none: Drive's delete is for
+    /// good, and the caller has not seen the others.
     fn delete(&self, path: &str, when: Precondition) -> Result<(), StoreError> {
-        let tag = cloud::delete_tag(&when, LABEL)?;
-        let files = self.find_files(path, 10)?;
-        if let Some(tag) = tag {
-            if !matches!(files.first(), Some(oldest) if self.at(&oldest.id, tag)?) {
-                return Err(cloud::changed(path, LABEL));
-            }
+        let Some(tag) = cloud::delete_tag(&when, LABEL)? else {
+            let files = self.find_files(path, store::MAX_LISTING)?;
+            return files.iter().rev().try_for_each(|file| self.delete_id(&file.id));
+        };
+        match self.find_files(path, 2)?.as_slice() {
+            [only] if self.at(&only.id, tag)? => self.delete_id(&only.id),
+            _ => Err(cloud::changed(path, LABEL)),
         }
-        files.iter().try_for_each(|file| self.delete_id(&file.id))
     }
 
     /// The revision the lookup by name names, without reading the file.
     fn revision(&self, path: &str) -> Result<Option<Revision>, StoreError> {
         Ok(self.find_file(path)?.and_then(|file| file.head))
+    }
+
+    /// The `modifiedTime` the lookup by name names: of the same file `get` reads.
+    fn modified(&self, path: &str) -> Result<Option<SystemTime>, StoreError> {
+        Ok(self.find_file(path)?.and_then(|file| file.modified))
+    }
+
+    fn several(&self, path: &str) -> Result<bool, StoreError> {
+        Ok(self.find_files(path, 2)?.len() > 1)
+    }
+
+    /// Every file of the name, the oldest first; one deleted meanwhile is left out.
+    fn copies(&self, path: &str) -> Result<Vec<Vec<u8>>, StoreError> {
+        let mut copies = Vec::new();
+        for file in self.find_files(path, store::MAX_LISTING)? {
+            let read = cloud::steady(path, LABEL, || match self.head(&file.id)? {
+                Some(before) => self.download(&file.id, before),
+                None => Err(StoreError::not_found(format!("A file named {path} is gone from Google Drive"))),
+            });
+            match read {
+                Ok((bytes, _)) => copies.push(bytes),
+                Err(e) if e.kind == Kind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(copies)
     }
 
     fn quota(&self) -> Result<Option<Quota>, StoreError> {
@@ -438,7 +517,6 @@ impl Store for GoogleDrive {
 mod tests {
     use super::*;
     use crate::cloud::tests::{setup, MemPlatform};
-    use crate::error::Kind;
     use crate::http::tests::serve_requests;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -481,13 +559,14 @@ mod tests {
     }
 
     /// One request as the fake Drive saw it: the method, the path, the decoded
-    /// search and fields, and the body.
+    /// search, fields and page token, and the body.
     #[derive(Debug, Clone)]
     struct Seen {
         method: String,
         path: String,
         q: String,
         fields: String,
+        page: String,
         body: String,
     }
 
@@ -502,8 +581,8 @@ mod tests {
             let method = parts.next().unwrap_or_default().to_string();
             let target = url::Url::parse(&format!("http://drive{}", parts.next().unwrap_or_default())).unwrap();
             let param = |name: &str| target.query_pairs().find(|(k, _)| k == name).map(|(_, v)| v.into_owned()).unwrap_or_default();
-            let (q, fields) = (param("q"), param("fields"));
-            let seen = Seen { method, path: target.path().to_string(), q, fields, body: String::from_utf8_lossy(body).into_owned() };
+            let (q, fields, page) = (param("q"), param("fields"), param("pageToken"));
+            let seen = Seen { method, path: target.path().to_string(), q, fields, page, body: String::from_utf8_lossy(body).into_owned() };
             let (status, reply) = answer(&seen);
             kept.lock().unwrap().push(seen);
             crate::http::tests::respond(status, "", &reply)
@@ -639,6 +718,21 @@ mod tests {
     }
 
     #[test]
+    fn a_files_time_is_the_one_of_the_file_read() {
+        let (drive, log) = fake_drive(|seen| match seen.q.contains("name = 'db.kdbx'") {
+            _ if is_folder_search(seen) => files(&["n"]),
+            true => (200, r#"{"files": [{"id": "older", "modifiedTime": "2020-09-13T12:26:40.123Z"}, {"id": "younger", "modifiedTime": "2021-01-01T00:00:00Z"}]}"#.into()),
+            false if seen.q.contains("name = 'garbled'") => (200, r#"{"files": [{"id": "f", "modifiedTime": "yesterday"}]}"#.into()),
+            false => files(&[]),
+        });
+        let time = SystemTime::UNIX_EPOCH + std::time::Duration::from_millis(1_600_000_000_123);
+        assert_eq!(drive.modified("db.kdbx"), Ok(Some(time)));
+        assert_eq!(drive.modified("garbled"), Ok(None));
+        assert_eq!(drive.modified("missing"), Ok(None));
+        assert!(log.lock().unwrap().iter().any(|seen| seen.fields.contains("modifiedTime")));
+    }
+
+    #[test]
     fn a_write_against_another_revision_is_changed_and_sends_nothing() {
         let (drive, log) = drive_with(vec![&["f"]], vec!["r-f"]);
         let stale = Precondition::IfMatch(Revision::Strong("r-old".into()));
@@ -649,6 +743,99 @@ mod tests {
         let current = Precondition::IfMatch(Revision::Strong("r-f".into()));
         assert_eq!(drive.put("db.kdbx", b"x", current).unwrap(), Revision::Strong("r9".into()));
         assert!(log.lock().unwrap().iter().any(|seen| seen.method == "PATCH" && seen.path == "/upload/drive/v3/files/f"));
+    }
+
+    /// The files deleted so far, in order.
+    fn deleted(log: &Mutex<Vec<Seen>>) -> Vec<String> {
+        let log = log.lock().unwrap();
+        log.iter().filter(|seen| seen.method == "DELETE").map(|seen| seen.path.rsplit('/').next().unwrap().to_string()).collect()
+    }
+
+    #[test]
+    fn a_delete_under_a_condition_deletes_none_of_several_files() {
+        let current = || Precondition::IfMatch(Revision::Strong("r-f".into()));
+        let (drive, log) = drive_with(vec![&["f", "younger"]], vec!["r-f"]);
+        assert_eq!(drive.delete("db.kdbx", current()).unwrap_err().kind, Kind::Changed, "the oldest is at the revision, the other is unseen");
+        assert!(deleted(&log).is_empty());
+        let (drive, log) = drive_with(vec![&["f"]], vec!["r-f"]);
+        drive.delete("db.kdbx", current()).unwrap();
+        assert_eq!(deleted(&log), ["f"]);
+        let (drive, _) = drive_with(vec![&[]], vec!["r-f"]);
+        assert_eq!(drive.delete("db.kdbx", current()).unwrap_err().kind, Kind::Changed, "gone");
+    }
+
+    #[test]
+    fn a_delete_without_a_condition_deletes_every_file_of_the_name() {
+        let page = |ids: std::ops::Range<u32>, next: Option<&str>| {
+            let files: Vec<_> = ids.map(|n| serde_json::json!({ "id": format!("f{n}") })).collect();
+            (200, serde_json::json!({ "files": files, "nextPageToken": next }).to_string())
+        };
+        let (drive, log) = fake_drive(move |seen| match (seen.method.as_str(), seen.page.as_str()) {
+            ("DELETE", _) => (204, String::new()),
+            _ if is_folder_search(seen) => files(&["n"]),
+            (_, "") => page(0..11, Some("p2")),
+            // Drive may give an empty page before the last one.
+            (_, "p2") => page(0..0, Some("p3")),
+            _ => page(11..14, None),
+        });
+        drive.delete("db.kdbx", Precondition::None).unwrap();
+        let youngest_first: Vec<String> = (0..14).rev().map(|n| format!("f{n}")).collect();
+        assert_eq!(deleted(&log), youngest_first);
+    }
+
+    #[test]
+    fn a_delete_sees_a_file_in_a_folder_that_appeared_since() {
+        let folders = folders_then(&["a"], &["a", "b"]);
+        let (drive, log) = fake_drive(move |seen| match seen.method.as_str() {
+            "DELETE" => (204, String::new()),
+            _ if is_folder_search(seen) => folders(),
+            _ if seen.q.contains("'b' in parents") => files(&["f", "in-b"]),
+            _ => files(&["f"]),
+        });
+        drive.list("").unwrap();
+        drive.delete("db.kdbx", Precondition::None).unwrap();
+        assert_eq!(deleted(&log), ["in-b", "f"]);
+    }
+
+    #[test]
+    fn a_folder_search_that_lags_hides_no_file_found_before() {
+        // The folder made here is not in the search's answer for a while.
+        let folders = folders_then(&["a"], &[]);
+        let (drive, log) = fake_drive(move |seen| match seen.method.as_str() {
+            "DELETE" => (204, String::new()),
+            _ if is_folder_search(seen) => folders(),
+            _ if seen.q.contains("'a' in parents") => files(&["f"]),
+            _ => files(&[]),
+        });
+        drive.list("").unwrap();
+        assert_eq!(drive.several("db.kdbx"), Ok(false));
+        assert_eq!(drive.revision("db.kdbx"), Ok(Some(Revision::Strong("r-f".into()))), "the folder is still known");
+        drive.delete("db.kdbx", Precondition::None).unwrap();
+        assert_eq!(deleted(&log), ["f"]);
+    }
+
+    #[test]
+    fn several_files_of_a_name_are_told_and_each_one_is_read() {
+        // The other device made a folder of its own, with its file in it.
+        let folders = folders_then(&["a"], &["a", "b"]);
+        let (drive, log) = fake_drive(move |seen| match (seen.method.as_str(), seen.path.as_str()) {
+            _ if is_folder_search(seen) => folders(),
+            ("GET", "/drive/v3/files") if seen.q.contains("'b' in parents") => files(&["f", "gone", "younger"]),
+            ("GET", "/drive/v3/files") => files(&["f"]),
+            ("GET", "/drive/v3/files/gone") => (404, "{}".into()),
+            ("GET", path) if seen.fields.contains("headRevisionId") => (200, format!(r#"{{"headRevisionId":"r-{path}"}}"#)),
+            ("GET", "/drive/v3/files/f") => (200, "abc".into()),
+            ("GET", "/drive/v3/files/younger") => (200, "xyz".into()),
+            _ => (500, "unexpected".into()),
+        });
+        drive.list("").unwrap();
+        assert_eq!(drive.several("db.kdbx"), Ok(true));
+        assert_eq!(drive.copies("db.kdbx"), Ok(vec![b"abc".to_vec(), b"xyz".to_vec()]), "the oldest first");
+        assert!(log.lock().unwrap().iter().all(|seen| seen.method == "GET"), "nothing is written");
+        let (drive, _) = drive_with(vec![&["f"]], vec!["r-f"]);
+        assert_eq!(drive.several("db.kdbx"), Ok(false));
+        let (drive, _) = drive_with(vec![&[]], vec!["r-f"]);
+        assert_eq!((drive.several("db.kdbx"), drive.copies("db.kdbx")), (Ok(false), Ok(Vec::new())));
     }
 
     #[test]

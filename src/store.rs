@@ -1,7 +1,8 @@
 //! The store interface (spec §4.1): what every store can do, whatever it is
 //! underneath. Paths are relative to the store's root, with `/` between parts.
 
-use crate::error::StoreError;
+use crate::error::{Kind, StoreError};
+use std::time::SystemTime;
 
 /// What a store says identifies a version of a file.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -118,6 +119,44 @@ pub trait Store: Send + Sync {
     fn revision(&self, path: &str) -> Result<Option<Revision>, StoreError> {
         let _ = path;
         Ok(None)
+    }
+    /// When the file at `path` was last modified, as the store says; `None`
+    /// when the store cannot say, or there is no such file. For showing to
+    /// people only: stores' clocks differ, some let a client set the time, and
+    /// a later time does not mean newer content. Nothing is ever decided by it.
+    fn modified(&self, path: &str) -> Result<Option<SystemTime>, StoreError> {
+        let _ = path;
+        Ok(None)
+    }
+    /// Whether more than one file answers to `path`, as Google Drive allows;
+    /// class A does not sync such a file (spec §6.1). By default a name is one
+    /// file.
+    fn several(&self, path: &str) -> Result<bool, StoreError> {
+        let _ = path;
+        Ok(false)
+    }
+    /// The bytes of every file that answers to `path`, the one `get` reads
+    /// first; none when there is no such file. For an app to bring together
+    /// what `several` found; spec §4.2 gives the steps that lose nothing, as
+    /// the delete that follows is for good. By default a name is one file, the
+    /// one `get` reads.
+    fn copies(&self, path: &str) -> Result<Vec<Vec<u8>>, StoreError> {
+        match self.get(path) {
+            Ok((bytes, _)) => Ok(vec![bytes]),
+            Err(e) if e.kind == Kind::NotFound => Ok(Vec::new()),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+/// The time this many seconds after 1970 began (before it, when negative);
+/// `None` when the system's clock does not reach that far.
+#[cfg(feature = "http")]
+pub(crate) fn time_at(seconds: i64) -> Option<SystemTime> {
+    let away = std::time::Duration::from_secs(seconds.unsigned_abs());
+    match seconds < 0 {
+        true => SystemTime::UNIX_EPOCH.checked_sub(away),
+        false => SystemTime::UNIX_EPOCH.checked_add(away),
     }
 }
 

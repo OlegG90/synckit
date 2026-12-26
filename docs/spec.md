@@ -81,6 +81,13 @@ trait Store: Send + Sync {
     fn revision(&self, path: &str) -> Result<Option<Revision>, StoreError> {   // without reading the file
         Ok(None)                                                                // the store cannot say
     }
+    fn modified(&self, path: &str) -> Result<Option<SystemTime>, StoreError> { // for showing to people only
+        Ok(None)                                                                // the store cannot say
+    }
+    fn several(&self, path: &str) -> Result<bool, StoreError> {                // more than one file of the name
+        Ok(false)                                                               // a name is one file
+    }
+    fn copies(&self, path: &str) -> Result<Vec<Vec<u8>>, StoreError> { … }     // each one's bytes; by default `get`'s
 }
 
 enum Precondition { None, IfMatch(Revision), IfAbsent }
@@ -105,6 +112,18 @@ such file. By default the store cannot say; WebDAV answers with a stat (`PROPFIN
 the file's metadata (one call). A folder keeps the default. A condition on a kind of revision the store never
 hands out (a `Hash` on a cloud) is `Unsupported`: a mistake in the caller.
 
+`modified(path)` says when the file was last modified, as the store has it (§4.2), without reading the file;
+`None` when the store cannot say, there is no such file, or the time cannot be parsed. It is **for showing to
+people only**, such as next to the question which of two different files to keep (§6.1), also when the app
+cannot open one of them. No pass, merge or condition uses it: stores' clocks differ, some let a client set the
+time, and a later time does not mean newer content. By default the store cannot say, so a store that wraps
+another one answers `None` until it passes the call on.
+
+`several(path)` says whether more than one file answers to `path`, and `copies(path)` gives the bytes of each,
+the one `get` reads first (an empty list when there is none). By default a name is one file; Google Drive,
+which allows several, implements both (§4.2). Class A asks `several` in every pass that reads the file (§6.1).
+A store that wraps Google Drive has to pass both calls on, or duplicates go unseen.
+
 **Conditional writes.** `Atomic`: the store refuses a write whose condition fails (WebDAV `If-Match`,
 Dropbox `update` with `rev`, OneDrive `If-Match`). `CheckThenWrite`: SyncKit reads the revision right before
 the write (Google Drive). `ContentOnly`: a folder — SyncKit compares the content hash before the replace.
@@ -123,6 +142,18 @@ per-device files (classes B, C, D) use it. None of SyncKit's stores is `None`; a
 | **OneDrive** | SyncKit's own client (ureq); OpenDAL `onedrive` later, optional | `eTag` (it also moves on metadata changes; a spurious `Changed` costs class A only a read, and `cTag` is not taken by `If-Match`) | `Atomic`: `IfMatch` is `If-Match` on the file found by name, written by its id, so a file deleted meanwhile is never made again (`412`, or a file gone, is `Changed`), `IfAbsent` a create with `conflictBehavior=fail` (`409` is `Changed`). A download reads the item before and after it (the bytes come from a short-lived https address that does not name the revision), and is made again if the `eTag` moved | the app's folder, flat; a new refresh token on every refresh is kept; names with `"*:<>?|` get `_` |
 | **Platform document** (`document`) | `DocumentStore` over the app's `Document` (§4.6) | `Hash` | `ContentOnly`: a read right before the replace; `IfAbsent` holds while the document is gone or empty | one file; see §4.6 |
 
+**The time a file was last modified** (`modified`, §4.1) is the store's own where it also keeps one a client
+declared, and costs one metadata request:
+
+| Store | From |
+|---|---|
+| WebDAV | `getlastmodified`, from a `PROPFIND` of SyncKit's own, depth 0 (OpenDAL's stat fails on a time it cannot parse); `None` when the server leaves it out |
+| Folder | the file system's modification time, from a stat |
+| Dropbox | `server_modified` from `get_metadata`, not `client_modified` |
+| Google Drive | `modifiedTime`, from the lookup by name, so it is of the same file `get` reads |
+| OneDrive | the item's `lastModifiedDateTime`, not the one in `fileSystemInfo` |
+| Platform document | `None`: the app holds the document and can ask its platform |
+
 **The clouds' clients** are SyncKit's own (ureq, rustls on ring) and follow the same rules:
 
 - **Files by name**, in the app's folder. An app that kept a cloud file by its id maps it to its name once
@@ -134,6 +165,26 @@ per-device files (classes B, C, D) use it. None of SyncKit's stores is `None`; a
 - **Errors:** a cloud's answers are sorted into the kinds of §4.3 (a rate limit, `5xx`, a full account) as
   WebDAV's are; the engine retries, not the client.
 - **Drive duplicates:** the oldest file with a name wins (`IfAbsent` included, above).
+  - **A delete** without a condition deletes every file of the name, however many, or the next oldest would
+    become the file; the youngest goes first, so one cut short leaves the oldest. With `IfMatch` and several
+    files it deletes none and is `Changed`: the condition names one version, the caller has not seen the
+    others, and Drive's delete does not go through the trash. It stays `Changed` until one file is left, so a
+    caller must not repeat it in a loop. Both look the app's folders up again first.
+  - **Class A stops** at several files (`several`, a lookup by name with a limit of two, the app's folders
+    looked up again first), since the younger ones may hold what no device has seen (§6.1). Per-device files
+    (classes B and C) and blobs named by their content (class D) go on with the oldest.
+  - **The way out.** In a visible folder the person can rename or delete the files they do not want. In the
+    hidden folder nobody sees them, so the app does it, as the person's action, in this order:
+    1. `copies(path)` reads each file; the app merges them or lets the person choose, and saves the result
+       as the local file.
+    2. `engine.forget_file`: whatever is in the store after this is a question (`Differs`), never a download
+       over the local file, also when the app ends or the network goes in the next step.
+    3. `delete(path, None)`. A write by another device since `copies` is deleted unseen, so the app reads
+       the copies again right before, and starts over if they differ.
+    4. `link_file(Merge)`: it uploads the local file, or merges with one another device uploaded in the
+       meantime (`KeepLocal` would write over it).
+
+    SyncKit never merges or deletes the copies by itself.
 - **A read costs a call more** on Google Drive and OneDrive: the revision after the download, as the download
   does not name it. Every read pays it, per-device files too: one kind of read is simpler than two, and the
   call is small next to the download. A file that keeps changing through three downloads is `Changed`.
@@ -384,6 +435,16 @@ For data that is one file with a format-defined merge.
   it, a pass fails after a stat and reads nothing, whatever the local file did (a refused file is never
   written over); like the tag of the last sync, that tag lives in memory only, so the first pass after a
   start or `sync_now` reads the file.
+- **Several files of the name** (Google Drive allows them, §4.2): a pass that has read the remote file asks the
+  store's `several(path)` before it links, downloads, merges or uploads, and `link_file` does the same
+  whatever the choice, since the person chose without seeing the other file. When there are several, it fails
+  as `Data`, naming the store and the file: nothing is written on either side, and what SyncKit remembers of
+  the file stays. Every pass that reads the file fails so until one file is left (§4.2 says how to get there).
+  A pass that ends on an unchanged strong tag does not ask: the device that wrote a younger file finds out on
+  its own next pass, as the store names the oldest one. In a visible folder, where each device may have made a
+  folder of its own at first, it can take until the app's folders are looked up again (a local change, a
+  listing, `sync_now`, a start); until then it only does nothing. A search that lags can hide a duplicate; the next pass
+  that reads the file catches it.
 - **Hooks** (`trait FileHooks`): `read_local() -> Local { bytes, mark }`, `local_changed_since(mark)`,
   `verify(bytes) -> Verdict`, where `Verdict` is `Accept`, `Refuse(reason)` or **`Defer`** (the app cannot
   check the file now — its data is locked: the pass ends as `Deferred`, nothing is recorded against the
@@ -414,8 +475,8 @@ For data that is one file with a format-defined merge.
   `Unsupported` before anything is read. On a folder and a platform document (`ContentOnly`) and on Google
   Drive (`CheckThenWrite`) the condition is a check right before the write, so a write by another device in
   that moment is not caught.
-- **What the app shows.** `Deferred` and a refused file (`Data`) are the app's to show: the store's state
-  does not tell them (§5.5). Its `run` may return `Ok` for `Deferred`, so the job is not retried.
+- **What the app shows.** `Deferred`, a refused file and several files of the name (both `Data`) are the app's to
+  show: the store's state does not tell them (§5.5). Its `run` may return `Ok` for `Deferred`, so the job is not retried.
 
 ### 6.2 Class B — registers by key, newest wins
 
@@ -607,17 +668,17 @@ and keeps it, and SyncKit's engine names stores by id only.
   tree is checked to hold no HTTP or TLS crate (`ring`, `rustls`, `reqwest`, `hyper`).
 
 Built so far: the fake store is `src/fake.rs` (a fault answers the next call of its kind; a file can vanish
-right after a listing), and the classes' matrix runs against it (`classes::matrix`), with the engine's
+right after a listing, or be one of several of its name), and the classes' matrix runs against it (`classes::matrix`), with the engine's
 offline-and-back case. The property tests draw records from fixed seeds, so a failure names the seed that
 shows it. CI is `.github/workflows/ci.yml`, on every pull request against `main` and every push to it;
 `cargo clippy` fails on a warning. `cargo audit` is in `audit.yml`, which also runs weekly. Class A's tests
 (`file::tests`) meet the matrix's cases only it reaches: another device's write between decision and upload,
-and a weak tag right after a write. Not built yet: the compatibility fixtures.
+a weak tag right after a write, and several files of the name. Not built yet: the compatibility fixtures.
 
 ## 10. Open questions
 
 - **Clock** for classes B and C: the device's clock (now), the store's time from its metadata, or a hybrid
-  logical clock.
+  logical clock. The store's time would not be `modified`, which is for showing only (§4.1).
 - **WebDAV conditional write:** keep SyncKit's own `PUT`, or use the conditional writes OpenDAL's webdav
   service has since 0.60.
 - **A NAS over https:** pinning (§4.5) as the default, or a real certificate as a setup step.

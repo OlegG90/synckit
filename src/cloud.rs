@@ -7,9 +7,10 @@ use crate::http;
 use crate::oauth::{self, PendingLogin, Provider, Redirect, TokenCache};
 use crate::platform::Platform;
 use crate::secret::Secret;
-use crate::store::{Precondition, Revision, Store};
+use crate::store::{time_at, Precondition, Revision, Store};
 use crate::lock::Locks;
 use std::sync::{Arc, OnceLock};
+use std::time::{Duration, SystemTime};
 
 /// What the app gives for a cloud (spec §7.1): its OAuth client and where the
 /// login is kept. Client ids and secrets are the app's; SyncKit holds none.
@@ -244,6 +245,57 @@ pub(crate) fn revision_in(metadata: &serde_json::Value, key: &str, label: &str) 
     metadata[key].as_str().map(|tag| Revision::Strong(tag.to_string())).ok_or_else(|| StoreError::data(format!("{label} named no revision of the file")))
 }
 
+/// The time a file's metadata names under `key`, for `Store::modified`;
+/// `None` when it names none, or one that cannot be parsed.
+pub(crate) fn time_in(metadata: &serde_json::Value, key: &str) -> Option<SystemTime> {
+    rfc3339(metadata[key].as_str()?)
+}
+
+/// The time an RFC 3339 text names (`2026-12-26T10:20:30.5Z`), as the clouds
+/// write their times.
+fn rfc3339(text: &str) -> Option<SystemTime> {
+    let number = |text: &str| text.bytes().all(|b| b.is_ascii_digit()).then(|| text.parse::<i64>().ok()).flatten();
+    // Numbers of a fixed width, and what follows each.
+    let field = |at: usize, width: usize, after: &[u8]| {
+        let digits = text.get(at..at + width)?;
+        after.contains(text.as_bytes().get(at + width)?).then(|| number(digits)).flatten()
+    };
+    let (year, month, day) = (field(0, 4, b"-")?, field(5, 2, b"-")?, field(8, 2, b"Tt ")?);
+    let (hour, minute, second) = (field(11, 2, b":")?, field(14, 2, b":")?, field(17, 2, b".Zz+-")?);
+    let zone_at = 19 + text[19..].find(['Z', 'z', '+', '-'])?;
+    let (fraction, zone) = (&text[19..zone_at], &text[zone_at..]);
+    let nanos = match fraction.strip_prefix('.') {
+        Some(digits) if !digits.is_empty() => number(&format!("{:0<9.9}", digits))?,
+        Some(_) => return None,
+        None => 0,
+    };
+    let offset = match zone {
+        "Z" | "z" => 0,
+        _ => {
+            let (hours, minutes) = zone[1..].split_once(':').filter(|(h, m)| h.len() == 2 && m.len() == 2)?;
+            let (hours, minutes) = (number(hours).filter(|h| *h < 24)?, number(minutes).filter(|m| *m < 60)?);
+            let seconds = hours * 3600 + minutes * 60;
+            if zone.starts_with('-') { -seconds } else { seconds }
+        }
+    };
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days_in_month = match month {
+        2 => 28 + i64::from(leap),
+        4 | 6 | 9 | 11 => 30,
+        1..=12 => 31,
+        _ => return None,
+    };
+    // A leap second is written as 60.
+    if !(1..=days_in_month).contains(&day) || hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+    // Days since 1970, counting years from March so a leap day is a year's last.
+    let (y, m) = if month > 2 { (year, month - 3) } else { (year - 1, month + 9) };
+    let days = y * 365 + y.div_euclid(4) - y.div_euclid(100) + y.div_euclid(400) + (153 * m + 2) / 5 + day - 1 - 719_468;
+    let seconds = days * 86_400 + hour * 3600 + minute * 60 + second - offset;
+    time_at(seconds)?.checked_add(Duration::from_nanos(nanos.unsigned_abs()))
+}
+
 /// The revision a delete must find, from its condition: none, or `IfMatch`'s.
 pub(crate) fn delete_tag<'a>(when: &'a Precondition, label: &str) -> Result<Option<&'a str>, StoreError> {
     match when {
@@ -442,6 +494,34 @@ pub(crate) mod tests {
         let (login, platform) = renewing(|login| login.keep(&Secret::new("r2")).unwrap());
         assert_eq!(login.access().unwrap().expose(), "access-r2", "the new account's token, renewed again");
         assert_eq!(platform.credential_get("cloud").unwrap().expose(), "r2+");
+    }
+
+    #[test]
+    fn the_clouds_times_are_read_and_a_garbled_one_is_none() {
+        let at = |seconds: u64, millis: u64| Some(SystemTime::UNIX_EPOCH + Duration::from_millis(seconds * 1000 + millis));
+        for (text, time) in [
+            ("1970-01-01T00:00:00Z", at(0, 0)),
+            ("2020-09-13T12:26:40Z", at(1_600_000_000, 0)),
+            ("2020-09-13T12:26:40.123Z", at(1_600_000_000, 123)),
+            ("2020-09-13T12:26:40.5Z", at(1_600_000_000, 500)),
+            ("2020-09-13T12:26:40.1230000009Z", at(1_600_000_000, 123)),
+            ("2020-09-13T15:26:40+03:00", at(1_600_000_000, 0)),
+            ("2020-09-13T06:56:40.5-05:30", at(1_600_000_000, 500)),
+            ("2024-02-29T00:00:00Z", at(1_709_164_800, 0)),
+            ("2024-03-01T00:00:00Z", at(1_709_251_200, 0)),
+            ("2000-12-31T23:59:59Z", at(978_307_199, 0)),
+            ("1969-12-31T23:59:59Z", SystemTime::UNIX_EPOCH.checked_sub(Duration::from_secs(1))),
+        ] {
+            assert_eq!(rfc3339(text), time, "{text}");
+        }
+        for garbled in [
+            "", "yesterday", "2020-09-13", "2020-09-13T12:26:40", "2020-09-13T12:26Z", "2020-13-13T12:26:40Z", "2020-00-13T12:26:40Z",
+            "2023-02-29T00:00:00Z", "2020-09-00T12:26:40Z", "2020-09-13T24:26:40Z", "2020-09-13T12:26:40.Z", "2020-09-13T12:26:40.xZ", "2020-09-13T12:26:40Zz",
+            "2020-09-13T12:26:40+3", "2020-09-13T12:26:40+0300", "2020-09-13T12:26:40+24:00", "2020-09-13T12:26:40+03:60", "+020-09-13T12:26:40Z", "2020-09-13T12:26:40é", "é020-09-13T12:26:40Z",
+        ] {
+            assert_eq!(rfc3339(garbled), None, "{garbled}");
+        }
+        assert_eq!(time_in(&serde_json::json!({ "time": 5 }), "time"), None);
     }
 
     #[test]

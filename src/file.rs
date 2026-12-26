@@ -11,7 +11,9 @@
 //! file did not change, is the file not read at all; the same goes for a
 //! refused file the store names by the strong tag it was read under. An
 //! upload is conditional on the revision the pass read, so another device's
-//! write in between is never overwritten.
+//! write in between is never overwritten. Where the store holds several files
+//! of the name, a pass that read one goes no further: the others may hold what
+//! no device has seen.
 
 use crate::error::{Kind, StoreError};
 use crate::store::{sha256_hex, Conditional, Precondition, Revision, Store};
@@ -182,8 +184,9 @@ struct Remote {
 /// A file not linked yet is uploaded when the store has none, linked as it is
 /// when both sides are equal, and otherwise left for the person (`Differs`).
 /// A remote file `verify` refuses fails as `Data`, now and on every pass until
-/// it changes or the person asks for it to be checked again. A store without
-/// conditional writes is `Unsupported`.
+/// it changes or the person asks for it to be checked again; so does a file
+/// the store holds several of, until one is left. A store without conditional
+/// writes is `Unsupported`.
 pub(crate) fn sync_file(store: &dyn Store, path: &str, state: &mut FileState, hooks: &dyn FileHooks) -> Result<Synced, StoreError> {
     conditional(store)?;
     for _ in 0..MAX_TURNS {
@@ -200,7 +203,8 @@ pub(crate) fn sync_file(store: &dyn Store, path: &str, state: &mut FileState, ho
 /// remote file, the local one is uploaded whatever the choice, except
 /// `UseRemote`, which fails as `NotFound`. A file written meanwhile, in the
 /// store by another device or locally by the person, fails as `Changed`,
-/// since the person chose without seeing it.
+/// since the person chose without seeing it; several files of the name fail as
+/// `Data`, whatever the choice, for the same reason.
 pub(crate) fn link_file(store: &dyn Store, path: &str, state: &mut FileState, hooks: &dyn FileHooks, how: Link) -> Result<Synced, StoreError> {
     conditional(store)?;
     let Some(remote) = read_remote(store, path)? else {
@@ -263,9 +267,12 @@ pub(crate) fn unchanged(store: &dyn Store, path: &str, state: &FileState, hooks:
     Ok(!hooks.local_changed_since(mark) && store.revision(path)?.as_ref() == Some(kept))
 }
 
-/// The remote file, or `None` when the store has no such file.
+/// The remote file, or `None` when the store has no such file. One of several
+/// files of the name is `Data`, before anything is decided from it: the store
+/// reaches only one of them by name, and another may hold a newer version.
 fn read_remote(store: &dyn Store, path: &str) -> Result<Option<Remote>, StoreError> {
     match store.get(path) {
+        Ok(_) if store.several(path)? => Err(StoreError::data(format!("{} holds several files named {path}: nothing is synced until only one is left.", store.label()))),
         Ok((bytes, revision)) => Ok(Some(Remote { hash: sha256_hex(&bytes), bytes, revision })),
         Err(e) if e.kind == Kind::NotFound => Ok(None),
         Err(e) => Err(e),
@@ -742,6 +749,82 @@ pub(crate) mod tests {
         assert_eq!(link_file(&store, PATH, &mut state, &app, Link::UseRemote).unwrap_err().kind, Kind::NotFound);
         assert_eq!(link_file(&store, PATH, &mut state, &app, Link::KeepLocal), Ok(Synced::Uploaded));
         assert_eq!(store.bytes(PATH).unwrap(), b"a");
+    }
+
+    /// A pass or a link stops at several files of the name, and neither side
+    /// nor what is remembered of the file moves.
+    fn stops_at_several(store: &FakeStore, app: &App, state: &mut FileState, run: impl Fn(&mut FileState) -> Result<Synced, StoreError>) {
+        let before = (app.local(), store.copies(PATH).unwrap(), store.writes(), state.clone());
+        let stopped = run(state).unwrap_err();
+        assert_eq!(stopped.kind, Kind::Data);
+        assert!(stopped.message.contains("The fake store") && stopped.message.contains(PATH), "{}", stopped.message);
+        assert_eq!((app.local(), store.copies(PATH).unwrap(), store.writes(), state.clone()), before);
+    }
+
+    #[test]
+    fn two_first_uploads_that_both_stand_stop_the_next_pass() {
+        // This device linked its file; the other's older one shows only now.
+        let (store, app, mut state) = linked(b"b");
+        store.plant_older(PATH, b"a");
+        stops_at_several(&store, &app, &mut state, |state| sync_file(&store, PATH, state, &app));
+        app.save(b"b\nc");
+        stops_at_several(&store, &app, &mut state, |state| sync_file(&store, PATH, state, &app));
+        assert_eq!((app.verified.get(), app.merges.get()), (0, 0));
+    }
+
+    #[test]
+    fn an_older_file_restored_never_replaces_the_newer_content() {
+        let (store, app, mut state) = linked(b"a");
+        store.delete(PATH, Precondition::None).unwrap();
+        app.save(b"a\nb");
+        assert_eq!(link_file(&store, PATH, &mut state, &app, Link::KeepLocal), Ok(Synced::Uploaded));
+        store.plant_older(PATH, b"a");
+        stops_at_several(&store, &app, &mut state, |state| sync_file(&store, PATH, state, &app));
+    }
+
+    #[test]
+    fn linking_stops_at_several_files_whatever_the_choice() {
+        for local in [b"a", b"c"] {
+            let (store, app, mut state) = unlinked(local, Some(b"b"));
+            store.plant_older(PATH, b"a");
+            stops_at_several(&store, &app, &mut state, |state| sync_file(&store, PATH, state, &app));
+            for how in [Link::Merge, Link::UseRemote, Link::KeepLocal] {
+                stops_at_several(&store, &app, &mut state, |state| link_file(&store, PATH, state, &app, how));
+            }
+        }
+    }
+
+    #[test]
+    fn an_app_brings_several_files_together_and_goes_on() {
+        // What shows once the app has deleted the name: nothing; the oldest
+        // file, as the delete was cut short; another device's first upload.
+        for (left, merged) in [(None, "a\nb"), (Some("a"), "a\nb"), (Some("c"), "a\nb\nc")] {
+            let (store, app, _) = linked(b"b");
+            store.plant_older(PATH, b"a");
+            let copies = store.copies(PATH).unwrap();
+            assert_eq!(copies, [b"a", b"b"], "the one read by name first");
+            app.save(&copies.join(&b'\n'));
+            // `forget_file`.
+            let mut state = FileState::default();
+            store.delete(PATH, Precondition::None).unwrap();
+            if let Some(left) = left {
+                store.plant(PATH, left.as_bytes());
+            }
+            link_file(&store, PATH, &mut state, &app, Link::Merge).unwrap();
+            assert_eq!(store.copies(PATH).unwrap(), [merged.as_bytes()], "{left:?}");
+            assert_eq!(app.local(), merged.as_bytes(), "{left:?}");
+            assert_eq!(sync_file(&store, PATH, &mut state, &app), Ok(Synced::Nothing));
+        }
+    }
+
+    #[test]
+    fn a_forgotten_file_is_never_replaced_by_what_a_cut_short_delete_left() {
+        // The person keeps the younger file, the one this device holds already.
+        let (store, app, _) = linked(b"b");
+        store.plant(PATH, b"a");
+        let mut forgotten = FileState::default();
+        assert_eq!(sync_file(&store, PATH, &mut forgotten, &app), Ok(Synced::Differs));
+        assert_eq!(app.local(), b"b");
     }
 
     #[test]
