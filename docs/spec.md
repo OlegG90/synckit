@@ -174,12 +174,17 @@ declared, and costs one metadata request:
     looked up again first), since the younger ones may hold what no device has seen (§6.1). Per-device files
     (classes B and C) and blobs named by their content (class D) go on with the oldest.
   - **The way out.** In a visible folder the person can rename or delete the files they do not want. In the
-    hidden folder nobody sees them, so the app does it, as the person's action: `copies(path)` reads each
-    file; the app merges them or lets the person choose, and saves the result as the local file; then
-    `delete(path, None)` and `link_file(KeepLocal)`, which uploads it. The local save comes first, so an app
-    that ends in between has lost nothing. A write by another device between `copies` and the delete is
-    deleted unseen, so when the person took their time, the app reads the copies again right before the
-    delete and starts over if they differ. SyncKit never merges or deletes the copies by itself.
+    hidden folder nobody sees them, so the app does it, as the person's action, in this order:
+    1. `copies(path)` reads each file; the app merges them or lets the person choose, and saves the result
+       as the local file.
+    2. `engine.forget_file`: whatever is in the store after this is a question (`Differs`), never a download
+       over the local file, also when the app ends or the network goes in the next step.
+    3. `delete(path, None)`. A write by another device since `copies` is deleted unseen, so the app reads
+       the copies again right before, and starts over if they differ.
+    4. `link_file(Merge)`: it uploads the local file, or merges with one another device uploaded in the
+       meantime (`KeepLocal` would write over it).
+
+    SyncKit never merges or deletes the copies by itself.
 - **A read costs a call more** on Google Drive and OneDrive: the revision after the download, as the download
   does not name it. Every read pays it, per-device files too: one kind of read is simpler than two, and the
   call is small next to the download. A file that keeps changing through three downloads is `Changed`.
@@ -436,7 +441,9 @@ For data that is one file with a format-defined merge.
   as `Data`, naming the store and the file: nothing is written on either side, and what SyncKit remembers of
   the file stays. Every pass that reads the file fails so until one file is left (§4.2 says how to get there).
   A pass that ends on an unchanged strong tag does not ask: the device that wrote a younger file finds out on
-  its own next pass, as the store names the oldest one. A search that lags can hide a duplicate; the next pass
+  its own next pass, as the store names the oldest one. In a visible folder, where each device may have made a
+  folder of its own at first, it can take until the app's folders are looked up again (a local change, a
+  listing, `sync_now`, a start); until then it only does nothing. A search that lags can hide a duplicate; the next pass
   that reads the file catches it.
 - **Hooks** (`trait FileHooks`): `read_local() -> Local { bytes, mark }`, `local_changed_since(mark)`,
   `verify(bytes) -> Verdict`, where `Verdict` is `Accept`, `Refuse(reason)` or **`Defer`** (the app cannot
@@ -661,17 +668,17 @@ and keeps it, and SyncKit's engine names stores by id only.
   tree is checked to hold no HTTP or TLS crate (`ring`, `rustls`, `reqwest`, `hyper`).
 
 Built so far: the fake store is `src/fake.rs` (a fault answers the next call of its kind; a file can vanish
-right after a listing), and the classes' matrix runs against it (`classes::matrix`), with the engine's
+right after a listing, or be one of several of its name), and the classes' matrix runs against it (`classes::matrix`), with the engine's
 offline-and-back case. The property tests draw records from fixed seeds, so a failure names the seed that
 shows it. CI is `.github/workflows/ci.yml`, on every pull request against `main` and every push to it;
 `cargo clippy` fails on a warning. `cargo audit` is in `audit.yml`, which also runs weekly. Class A's tests
 (`file::tests`) meet the matrix's cases only it reaches: another device's write between decision and upload,
-and a weak tag right after a write. Not built yet: the compatibility fixtures.
+a weak tag right after a write, and several files of the name. Not built yet: the compatibility fixtures.
 
 ## 10. Open questions
 
 - **Clock** for classes B and C: the device's clock (now), the store's time from its metadata, or a hybrid
-  logical clock.
+  logical clock. The store's time would not be `modified`, which is for showing only (§4.1).
 - **WebDAV conditional write:** keep SyncKit's own `PUT`, or use the conditional writes OpenDAL's webdav
   service has since 0.60.
 - **A NAS over https:** pinning (§4.5) as the default, or a real certificate as a setup step.

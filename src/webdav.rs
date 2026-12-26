@@ -328,7 +328,8 @@ impl Store for WebDav {
             return Ok(None);
         }
         let time = inside(&xml, "getlastmodified").and_then(|time| Timestamp::parse_rfc2822(time).ok());
-        Ok(time.map(SystemTime::from))
+        // OpenDAL's own conversion panics on a time the system cannot hold.
+        Ok(time.and_then(|time| store::time_at(time.into_inner().as_second())))
     }
 }
 
@@ -480,6 +481,9 @@ mod tests {
         }
         let time = SystemTime::UNIX_EPOCH + Duration::from_secs(1_600_000_000);
         assert_eq!(answering(r#"<d:getlastmodified b:dt="dateTime.rfc1123">Sun, 13 Sep 2020 12:26:40 GMT</d:getlastmodified>"#), Ok(Some(time)));
+        // A default date, before the system's clock begins on Windows: no panic.
+        let ancient = answering("<d:getlastmodified>Mon, 01 Jan 0001 00:00:00 GMT</d:getlastmodified>").unwrap();
+        assert!(ancient.is_none_or(|time| time < SystemTime::UNIX_EPOCH));
         assert_eq!(store(&refusing(401)).modified("a.json").unwrap_err().kind, Kind::SignIn);
     }
 

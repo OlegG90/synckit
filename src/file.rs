@@ -796,15 +796,35 @@ pub(crate) mod tests {
 
     #[test]
     fn an_app_brings_several_files_together_and_goes_on() {
-        let (store, app, mut state) = linked(b"b");
-        store.plant_older(PATH, b"a");
-        let copies = store.copies(PATH).unwrap();
-        assert_eq!(copies, [b"a", b"b"], "the one read by name first");
-        app.save(&copies.join(&b'\n'));
-        store.delete(PATH, Precondition::None).unwrap();
-        assert_eq!(link_file(&store, PATH, &mut state, &app, Link::KeepLocal), Ok(Synced::Uploaded));
-        assert_eq!(store.copies(PATH).unwrap(), [b"a\nb"]);
-        assert_eq!(sync_file(&store, PATH, &mut state, &app), Ok(Synced::Nothing));
+        // What shows once the app has deleted the name: nothing; the oldest
+        // file, as the delete was cut short; another device's first upload.
+        for (left, merged) in [(None, "a\nb"), (Some("a"), "a\nb"), (Some("c"), "a\nb\nc")] {
+            let (store, app, _) = linked(b"b");
+            store.plant_older(PATH, b"a");
+            let copies = store.copies(PATH).unwrap();
+            assert_eq!(copies, [b"a", b"b"], "the one read by name first");
+            app.save(&copies.join(&b'\n'));
+            // `forget_file`.
+            let mut state = FileState::default();
+            store.delete(PATH, Precondition::None).unwrap();
+            if let Some(left) = left {
+                store.plant(PATH, left.as_bytes());
+            }
+            link_file(&store, PATH, &mut state, &app, Link::Merge).unwrap();
+            assert_eq!(store.copies(PATH).unwrap(), [merged.as_bytes()], "{left:?}");
+            assert_eq!(app.local(), merged.as_bytes(), "{left:?}");
+            assert_eq!(sync_file(&store, PATH, &mut state, &app), Ok(Synced::Nothing));
+        }
+    }
+
+    #[test]
+    fn a_forgotten_file_is_never_replaced_by_what_a_cut_short_delete_left() {
+        // The person keeps the younger file, the one this device holds already.
+        let (store, app, _) = linked(b"b");
+        store.plant(PATH, b"a");
+        let mut forgotten = FileState::default();
+        assert_eq!(sync_file(&store, PATH, &mut forgotten, &app), Ok(Synced::Differs));
+        assert_eq!(app.local(), b"b");
     }
 
     #[test]

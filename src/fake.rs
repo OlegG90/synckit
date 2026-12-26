@@ -219,6 +219,10 @@ impl Store for FakeStore {
         let mut state = self.state();
         state.fault(Op::Delete)?;
         state.check(path, &when)?;
+        // A condition names one version only: the others are unseen.
+        if when != Precondition::None && state.younger.contains_key(path) {
+            return Err(StoreError::new(Kind::Changed, format!("The fake store holds several files named {path}")));
+        }
         state.files.remove(path);
         state.younger.remove(path);
         state.writes.push(path.to_string());

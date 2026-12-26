@@ -137,14 +137,26 @@ pub trait Store: Send + Sync {
     }
     /// The bytes of every file that answers to `path`, the one `get` reads
     /// first; none when there is no such file. For an app to bring together
-    /// what `several` found, before it deletes the name and writes one file.
-    /// By default a name is one file, the one `get` reads.
+    /// what `several` found; spec §4.2 gives the steps that lose nothing, as
+    /// the delete that follows is for good. By default a name is one file, the
+    /// one `get` reads.
     fn copies(&self, path: &str) -> Result<Vec<Vec<u8>>, StoreError> {
         match self.get(path) {
             Ok((bytes, _)) => Ok(vec![bytes]),
             Err(e) if e.kind == Kind::NotFound => Ok(Vec::new()),
             Err(e) => Err(e),
         }
+    }
+}
+
+/// The time this many seconds after 1970 began (before it, when negative);
+/// `None` when the system's clock does not reach that far.
+#[cfg(feature = "http")]
+pub(crate) fn time_at(seconds: i64) -> Option<SystemTime> {
+    let away = std::time::Duration::from_secs(seconds.unsigned_abs());
+    match seconds < 0 {
+        true => SystemTime::UNIX_EPOCH.checked_sub(away),
+        false => SystemTime::UNIX_EPOCH.checked_add(away),
     }
 }
 

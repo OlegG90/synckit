@@ -7,7 +7,7 @@ use crate::http;
 use crate::oauth::{self, PendingLogin, Provider, Redirect, TokenCache};
 use crate::platform::Platform;
 use crate::secret::Secret;
-use crate::store::{Precondition, Revision, Store};
+use crate::store::{time_at, Precondition, Revision, Store};
 use crate::lock::Locks;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime};
@@ -273,7 +273,8 @@ fn rfc3339(text: &str) -> Option<SystemTime> {
         "Z" | "z" => 0,
         _ => {
             let (hours, minutes) = zone[1..].split_once(':').filter(|(h, m)| h.len() == 2 && m.len() == 2)?;
-            let seconds = number(hours)? * 3600 + number(minutes)? * 60;
+            let (hours, minutes) = (number(hours).filter(|h| *h < 24)?, number(minutes).filter(|m| *m < 60)?);
+            let seconds = hours * 3600 + minutes * 60;
             if zone.starts_with('-') { -seconds } else { seconds }
         }
     };
@@ -292,9 +293,7 @@ fn rfc3339(text: &str) -> Option<SystemTime> {
     let (y, m) = if month > 2 { (year, month - 3) } else { (year - 1, month + 9) };
     let days = y * 365 + y.div_euclid(4) - y.div_euclid(100) + y.div_euclid(400) + (153 * m + 2) / 5 + day - 1 - 719_468;
     let seconds = days * 86_400 + hour * 3600 + minute * 60 + second - offset;
-    let whole = Duration::from_secs(seconds.unsigned_abs());
-    let time = if seconds < 0 { SystemTime::UNIX_EPOCH.checked_sub(whole) } else { SystemTime::UNIX_EPOCH.checked_add(whole) };
-    time?.checked_add(Duration::from_nanos(nanos.unsigned_abs()))
+    time_at(seconds)?.checked_add(Duration::from_nanos(nanos.unsigned_abs()))
 }
 
 /// The revision a delete must find, from its condition: none, or `IfMatch`'s.
@@ -518,7 +517,7 @@ pub(crate) mod tests {
         for garbled in [
             "", "yesterday", "2020-09-13", "2020-09-13T12:26:40", "2020-09-13T12:26Z", "2020-13-13T12:26:40Z", "2020-00-13T12:26:40Z",
             "2023-02-29T00:00:00Z", "2020-09-00T12:26:40Z", "2020-09-13T24:26:40Z", "2020-09-13T12:26:40.Z", "2020-09-13T12:26:40.xZ", "2020-09-13T12:26:40Zz",
-            "2020-09-13T12:26:40+3", "2020-09-13T12:26:40+0300", "+020-09-13T12:26:40Z", "2020-09-13T12:26:40é", "é020-09-13T12:26:40Z",
+            "2020-09-13T12:26:40+3", "2020-09-13T12:26:40+0300", "2020-09-13T12:26:40+24:00", "2020-09-13T12:26:40+03:60", "+020-09-13T12:26:40Z", "2020-09-13T12:26:40é", "é020-09-13T12:26:40Z",
         ] {
             assert_eq!(rfc3339(garbled), None, "{garbled}");
         }
