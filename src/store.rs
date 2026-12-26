@@ -1,7 +1,7 @@
 //! The store interface (spec §4.1): what every store can do, whatever it is
 //! underneath. Paths are relative to the store's root, with `/` between parts.
 
-use crate::error::StoreError;
+use crate::error::{Kind, StoreError};
 use std::time::SystemTime;
 
 /// What a store says identifies a version of a file.
@@ -127,6 +127,24 @@ pub trait Store: Send + Sync {
     fn modified(&self, path: &str) -> Result<Option<SystemTime>, StoreError> {
         let _ = path;
         Ok(None)
+    }
+    /// Whether more than one file answers to `path`, as Google Drive allows;
+    /// class A does not sync such a file (spec §6.1). By default a name is one
+    /// file.
+    fn several(&self, path: &str) -> Result<bool, StoreError> {
+        let _ = path;
+        Ok(false)
+    }
+    /// The bytes of every file that answers to `path`, the one `get` reads
+    /// first; none when there is no such file. For an app to bring together
+    /// what `several` found, before it deletes the name and writes one file.
+    /// By default a name is one file, the one `get` reads.
+    fn copies(&self, path: &str) -> Result<Vec<Vec<u8>>, StoreError> {
+        match self.get(path) {
+            Ok((bytes, _)) => Ok(vec![bytes]),
+            Err(e) if e.kind == Kind::NotFound => Ok(Vec::new()),
+            Err(e) => Err(e),
+        }
     }
 }
 

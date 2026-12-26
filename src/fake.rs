@@ -26,6 +26,9 @@ pub struct FakeStore(Mutex<State>);
 struct State {
     /// Each file's bytes and revision.
     files: BTreeMap<String, (Vec<u8>, u64)>,
+    /// The younger files of a name that has several, as on Google Drive: no
+    /// read or write by name reaches them.
+    younger: BTreeMap<String, Vec<Vec<u8>>>,
     /// When a file was last modified, where a test said so.
     modified: BTreeMap<String, SystemTime>,
     faults: Vec<(Op, StoreError)>,
@@ -118,6 +121,16 @@ impl FakeStore {
         self.state().insert(path, bytes);
     }
 
+    /// An older file of the same name shows, as Google Drive allows: the name
+    /// means it from now, and the file there was is a younger one.
+    pub fn plant_older(&self, path: &str, bytes: &[u8]) {
+        let mut state = self.state();
+        if let Some((younger, _)) = state.files.remove(path) {
+            state.younger.entry(path.to_string()).or_default().insert(0, younger);
+        }
+        state.insert(path, bytes);
+    }
+
     /// The store says the file was last modified then, until its next write.
     pub fn set_modified(&self, path: &str, time: SystemTime) {
         self.state().modified.insert(path.to_string(), time);
@@ -207,6 +220,7 @@ impl Store for FakeStore {
         state.fault(Op::Delete)?;
         state.check(path, &when)?;
         state.files.remove(path);
+        state.younger.remove(path);
         state.writes.push(path.to_string());
         Ok(())
     }
@@ -218,6 +232,16 @@ impl Store for FakeStore {
     fn modified(&self, path: &str) -> Result<Option<SystemTime>, StoreError> {
         let state = self.state();
         Ok(state.modified.get(path).filter(|_| state.files.contains_key(path)).copied())
+    }
+
+    fn several(&self, path: &str) -> Result<bool, StoreError> {
+        Ok(self.state().younger.contains_key(path))
+    }
+
+    fn copies(&self, path: &str) -> Result<Vec<Vec<u8>>, StoreError> {
+        let state = self.state();
+        let younger = state.younger.get(path).into_iter().flatten().cloned();
+        Ok(state.files.get(path).map(|(bytes, _)| bytes.clone()).into_iter().chain(younger).collect())
     }
 }
 

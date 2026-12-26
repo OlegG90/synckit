@@ -6,7 +6,7 @@
 //! writes, so a condition is checked right before the write.
 
 use crate::cloud::{self, Cloud, CloudSetup, Login};
-use crate::error::StoreError;
+use crate::error::{Kind, StoreError};
 use crate::http;
 use crate::oauth::{self, Provider};
 use crate::platform::Platform;
@@ -232,6 +232,16 @@ impl GoogleDrive {
         Ok(cloud::is_at(self.head(id)?, tag))
     }
 
+    /// A file's bytes, by its id, when it is at the revision `before` still
+    /// after the download, which does not say which revision it sent; `None`
+    /// when it moved.
+    fn download(&self, id: &str, before: Revision) -> Result<Option<(Vec<u8>, Revision)>, StoreError> {
+        let url = format!("{}?alt=media", self.file_url(id));
+        let reply = self.login.authorized(|bearer| http::send_file("GET", &url, &[("Authorization", bearer)], &[]))?;
+        let reply = self.login.expect(reply, &[200], "Google Drive download")?;
+        Ok((self.head(id)?.as_ref() == Some(&before)).then_some((reply.body, before)))
+    }
+
     /// Deletes a file by its id; one already gone is no failure.
     fn delete_id(&self, id: &str) -> Result<(), StoreError> {
         let reply = self.login.send("DELETE", &self.file_url(id), None, &[])?;
@@ -367,19 +377,15 @@ impl Store for GoogleDrive {
         }
     }
 
-    /// The download does not say which revision it sent, so the revision is
-    /// read before it (with the lookup by name) and after it, and the
-    /// download made again if it moved.
+    /// The revision is read before the download (with the lookup by name) and
+    /// after it, and the download made again if it moved.
     fn get(&self, path: &str) -> Result<(Vec<u8>, Revision), StoreError> {
         cloud::steady(path, LABEL, || {
             let Some(file) = self.find_file(path)? else {
                 return Err(StoreError::not_found(format!("Google Drive has no {path}")));
             };
             let before = file.head.ok_or_else(|| StoreError::data("Google Drive named no revision of the file"))?;
-            let url = format!("{}?alt=media", self.file_url(&file.id));
-            let reply = self.login.authorized(|bearer| http::send_file("GET", &url, &[("Authorization", bearer)], &[]))?;
-            let reply = self.login.expect(reply, &[200], "Google Drive download")?;
-            Ok((self.head(&file.id)?.as_ref() == Some(&before)).then_some((reply.body, before)))
+            self.download(&file.id, before)
         })
     }
 
@@ -456,6 +462,27 @@ impl Store for GoogleDrive {
         Ok(self.find_file(path)?.and_then(|file| file.modified))
     }
 
+    fn several(&self, path: &str) -> Result<bool, StoreError> {
+        Ok(self.find_every(path, 2)?.len() > 1)
+    }
+
+    /// Every file of the name, the oldest first; one deleted meanwhile is left out.
+    fn copies(&self, path: &str) -> Result<Vec<Vec<u8>>, StoreError> {
+        let mut copies = Vec::new();
+        for file in self.find_every(path, store::MAX_LISTING)? {
+            let read = cloud::steady(path, LABEL, || match self.head(&file.id)? {
+                Some(before) => self.download(&file.id, before),
+                None => Err(StoreError::not_found(format!("A file named {path} is gone from Google Drive"))),
+            });
+            match read {
+                Ok((bytes, _)) => copies.push(bytes),
+                Err(e) if e.kind == Kind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(copies)
+    }
+
     fn quota(&self) -> Result<Option<Quota>, StoreError> {
         let reply = self.get_url(&format!("{}/drive/v3/about?fields=storageQuota", self.api))?;
         let reply = self.login.expect(reply, &[200], "Google Drive space")?;
@@ -470,7 +497,6 @@ impl Store for GoogleDrive {
 mod tests {
     use super::*;
     use crate::cloud::tests::{setup, MemPlatform};
-    use crate::error::Kind;
     use crate::http::tests::serve_requests;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -759,6 +785,30 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn several_files_of_a_name_are_told_and_each_one_is_read() {
+        // The other device made a folder of its own, with its file in it.
+        let folders = folders_then(&["a"], &["a", "b"]);
+        let (drive, log) = fake_drive(move |seen| match (seen.method.as_str(), seen.path.as_str()) {
+            _ if is_folder_search(seen) => folders(),
+            ("GET", "/drive/v3/files") if seen.q.contains("'b' in parents") => files(&["f", "gone", "younger"]),
+            ("GET", "/drive/v3/files") => files(&["f"]),
+            ("GET", "/drive/v3/files/gone") => (404, "{}".into()),
+            ("GET", path) if seen.fields.contains("headRevisionId") => (200, format!(r#"{{"headRevisionId":"r-{path}"}}"#)),
+            ("GET", "/drive/v3/files/f") => (200, "abc".into()),
+            ("GET", "/drive/v3/files/younger") => (200, "xyz".into()),
+            _ => (500, "unexpected".into()),
+        });
+        drive.list("").unwrap();
+        assert_eq!(drive.several("db.kdbx"), Ok(true));
+        assert_eq!(drive.copies("db.kdbx"), Ok(vec![b"abc".to_vec(), b"xyz".to_vec()]), "the oldest first");
+        assert!(log.lock().unwrap().iter().all(|seen| seen.method == "GET"), "nothing is written");
+        let (drive, _) = drive_with(vec![&["f"]], vec!["r-f"]);
+        assert_eq!(drive.several("db.kdbx"), Ok(false));
+        let (drive, _) = drive_with(vec![&[]], vec!["r-f"]);
+        assert_eq!((drive.several("db.kdbx"), drive.copies("db.kdbx")), (Ok(false), Ok(Vec::new())));
     }
 
     #[test]

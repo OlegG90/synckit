@@ -84,6 +84,10 @@ trait Store: Send + Sync {
     fn modified(&self, path: &str) -> Result<Option<SystemTime>, StoreError> { // for showing to people only
         Ok(None)                                                                // the store cannot say
     }
+    fn several(&self, path: &str) -> Result<bool, StoreError> {                // more than one file of the name
+        Ok(false)                                                               // a name is one file
+    }
+    fn copies(&self, path: &str) -> Result<Vec<Vec<u8>>, StoreError> { … }     // each one's bytes; by default `get`'s
 }
 
 enum Precondition { None, IfMatch(Revision), IfAbsent }
@@ -114,6 +118,11 @@ people only**, such as next to the question which of two different files to keep
 cannot open one of them. No pass, merge or condition uses it: stores' clocks differ, some let a client set the
 time, and a later time does not mean newer content. By default the store cannot say, so a store that wraps
 another one answers `None` until it passes the call on.
+
+`several(path)` says whether more than one file answers to `path`, and `copies(path)` gives the bytes of each,
+the one `get` reads first (an empty list when there is none). By default a name is one file; Google Drive,
+which allows several, implements both (§4.2). Class A asks `several` in every pass that reads the file (§6.1).
+A store that wraps Google Drive has to pass both calls on, or duplicates go unseen.
 
 **Conditional writes.** `Atomic`: the store refuses a write whose condition fails (WebDAV `If-Match`,
 Dropbox `update` with `rev`, OneDrive `If-Match`). `CheckThenWrite`: SyncKit reads the revision right before
@@ -161,6 +170,16 @@ declared, and costs one metadata request:
     files it deletes none and is `Changed`: the condition names one version, the caller has not seen the
     others, and Drive's delete does not go through the trash. It stays `Changed` until one file is left, so a
     caller must not repeat it in a loop. Both look the app's folders up again first.
+  - **Class A stops** at several files (`several`, a lookup by name with a limit of two, the app's folders
+    looked up again first), since the younger ones may hold what no device has seen (§6.1). Per-device files
+    (classes B and C) and blobs named by their content (class D) go on with the oldest.
+  - **The way out.** In a visible folder the person can rename or delete the files they do not want. In the
+    hidden folder nobody sees them, so the app does it, as the person's action: `copies(path)` reads each
+    file; the app merges them or lets the person choose, and saves the result as the local file; then
+    `delete(path, None)` and `link_file(KeepLocal)`, which uploads it. The local save comes first, so an app
+    that ends in between has lost nothing. A write by another device between `copies` and the delete is
+    deleted unseen, so when the person took their time, the app reads the copies again right before the
+    delete and starts over if they differ. SyncKit never merges or deletes the copies by itself.
 - **A read costs a call more** on Google Drive and OneDrive: the revision after the download, as the download
   does not name it. Every read pays it, per-device files too: one kind of read is simpler than two, and the
   call is small next to the download. A file that keeps changing through three downloads is `Changed`.
@@ -411,6 +430,14 @@ For data that is one file with a format-defined merge.
   it, a pass fails after a stat and reads nothing, whatever the local file did (a refused file is never
   written over); like the tag of the last sync, that tag lives in memory only, so the first pass after a
   start or `sync_now` reads the file.
+- **Several files of the name** (Google Drive allows them, §4.2): a pass that has read the remote file asks the
+  store's `several(path)` before it links, downloads, merges or uploads, and `link_file` does the same
+  whatever the choice, since the person chose without seeing the other file. When there are several, it fails
+  as `Data`, naming the store and the file: nothing is written on either side, and what SyncKit remembers of
+  the file stays. Every pass that reads the file fails so until one file is left (§4.2 says how to get there).
+  A pass that ends on an unchanged strong tag does not ask: the device that wrote a younger file finds out on
+  its own next pass, as the store names the oldest one. A search that lags can hide a duplicate; the next pass
+  that reads the file catches it.
 - **Hooks** (`trait FileHooks`): `read_local() -> Local { bytes, mark }`, `local_changed_since(mark)`,
   `verify(bytes) -> Verdict`, where `Verdict` is `Accept`, `Refuse(reason)` or **`Defer`** (the app cannot
   check the file now — its data is locked: the pass ends as `Deferred`, nothing is recorded against the
@@ -441,8 +468,8 @@ For data that is one file with a format-defined merge.
   `Unsupported` before anything is read. On a folder and a platform document (`ContentOnly`) and on Google
   Drive (`CheckThenWrite`) the condition is a check right before the write, so a write by another device in
   that moment is not caught.
-- **What the app shows.** `Deferred` and a refused file (`Data`) are the app's to show: the store's state
-  does not tell them (§5.5). Its `run` may return `Ok` for `Deferred`, so the job is not retried.
+- **What the app shows.** `Deferred`, a refused file and several files of the name (both `Data`) are the app's to
+  show: the store's state does not tell them (§5.5). Its `run` may return `Ok` for `Deferred`, so the job is not retried.
 
 ### 6.2 Class B — registers by key, newest wins
 
