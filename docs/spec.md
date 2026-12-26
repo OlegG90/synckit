@@ -515,6 +515,18 @@ For membership (the files in a collection, bookmarks, tags).
   of them just added. `write_own` reads nothing and takes no turn, so an app that also writes the same own
   file whole keeps those writes apart itself. A broken own file is `Data` and is never written over; an app that would rather start it over handles
   that itself. The comparison with local elements, and the scan's safety, are the app's reconcile (§7.3).
+- **A set the app keeps itself, in several stores:** `merge_set(stores, layout, device, format, mine, usable,
+  now)` merges the app's own members, removals included, with every device's file in every store, and
+  writes nothing.
+  - `members` is the result, without the old removals that can be forgotten (§6.6). A present member `usable`
+    refuses (one this version of the app cannot use) never displaces one it accepts; it is in `unusable`
+    instead, unless a later event in `members` beats it.
+  - `stores` says, per store, whether this device's own file there already holds `members` and `unusable`,
+    compared as the format keeps them, or why it could not be read. One store that cannot be read does not
+    stop the others. A broken own file is `Data` for its store; the other files there still merge.
+  - The app's state may change while the stores are read, so the app takes a member only where its own record
+    is not newer. Then it writes its own file from the state after that, together with `unusable` (an element
+    only the own file holds would be lost otherwise), to each store that was read and is behind.
 
 ### 6.4 Class D — blobs addressed by content
 
@@ -563,6 +575,11 @@ new id, and its files are read on every merge from then on.
   event is a removal older than `KEEP_MS`: its addings at once, the removal once no other device's file
   still adds the element (or it would come back). Every device does it, so the element leaves every file.
   A device away longer than `KEEP_MS` that still holds an adding brings the element back; that is accepted.
+  An app that writes its own file whole from its state uses `merge_set` (§6.3) instead, or its next write
+  puts the removal back. `merge_set` leaves an old removal out of its result only when at least one store was
+  given, every file of the dataset in every store given was read, and nothing still adds the element: no
+  file, this device's own included, not the app's state, and no member the app cannot use. A broken file of
+  another device is passed over in the merge, but then no removal is forgotten: it may still add the element.
 - The legacy file (§6.5) is never deleted: no device writes it.
 
 ## 7. App integration

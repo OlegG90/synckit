@@ -8,7 +8,7 @@ use crate::lock::Locks;
 use crate::store::{Precondition, Store};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// The largest records file read (spec §8): a bigger one is not a dataset's.
 pub const MAX_RECORDS_BYTES: u64 = 16 * 1024 * 1024;
@@ -175,26 +175,39 @@ fn read_records(store: &dyn Store, name: &str, listed_size: u64) -> Result<Vec<u
     Ok(bytes)
 }
 
-/// Each device's records of a dataset, by file name. A file that is not the
-/// dataset's (another device's broken or oversized file) is passed over, so it
-/// never stops the rest; a store that can't be read fails.
-fn per_file<R>(store: &dyn Store, layout: &Layout, format: &dyn Format<R>) -> Result<Vec<(String, Vec<R>)>, StoreError> {
+/// The records in a file. A file that is not the dataset's (broken or too
+/// big) is `Data`.
+fn parse_records<R>(store: &dyn Store, name: &str, listed_size: u64, format: &dyn Format<R>) -> Result<Vec<R>, StoreError> {
+    let bytes = read_records(store, name, listed_size)?;
+    format.parse(&bytes).map_err(|e| StoreError::data(format!("{name} in {} is broken: {e}", store.label())))
+}
+
+/// A file's name, and its records or why it has none.
+type FileRead<R> = (String, Result<Vec<R>, StoreError>);
+
+/// Every listed file of a dataset, by name, with its records or why it has
+/// none: `NotFound` when it went after the listing, `Data` when it is not the
+/// dataset's. A store that can't be read fails.
+fn every_file<R>(store: &dyn Store, layout: &Layout, format: &dyn Format<R>) -> Result<Vec<FileRead<R>>, StoreError> {
     let listing = store.list("")?;
     let listed: Vec<String> = listing.iter().map(|e| e.name.clone()).collect();
     let mut found = Vec::new();
     for name in layout.files(&listed) {
         let size = listing.iter().find(|e| e.name == name).map_or(0, |e| e.size);
-        let bytes = match read_records(store, &name, size) {
-            Ok(bytes) => bytes,
-            // Gone between the listing and the read, or not the dataset's.
-            Err(e) if matches!(e.kind, Kind::NotFound | Kind::Data) => continue,
-            Err(e) => return Err(e),
-        };
-        if let Ok(records) = format.parse(&bytes) {
-            found.push((name, records));
+        match parse_records(store, &name, size, format) {
+            Err(e) if !matches!(e.kind, Kind::NotFound | Kind::Data) => return Err(e),
+            records => found.push((name, records)),
         }
     }
     Ok(found)
+}
+
+/// Each device's records of a dataset, by file name. A file that is not the
+/// dataset's (another device's broken or oversized file) is passed over, so it
+/// never stops the rest; a store that can't be read fails.
+fn per_file<R>(store: &dyn Store, layout: &Layout, format: &dyn Format<R>) -> Result<Vec<(String, Vec<R>)>, StoreError> {
+    let files = every_file(store, layout, format)?;
+    Ok(files.into_iter().filter_map(|(name, records)| Some((name, records.ok()?))).collect())
 }
 
 /// Every device's records of a dataset, or `None` when no device ever wrote
@@ -250,11 +263,9 @@ pub fn write_own<R>(store: &dyn Store, layout: &Layout, device: &str, format: &d
 /// empty. A broken one is `Data` and a store that can't be read fails, so a
 /// write never drops what the file held.
 fn own_records<R>(store: &dyn Store, layout: &Layout, device: &str, format: &dyn Format<R>) -> Result<Vec<R>, StoreError> {
-    let name = layout.own(device);
-    match read_records(store, &name, 0) {
-        Ok(bytes) => format.parse(&bytes).map_err(|e| StoreError::data(format!("{name} in {} is broken: {e}", store.label()))),
+    match parse_records(store, &layout.own(device), 0, format) {
         Err(e) if e.kind == Kind::NotFound => Ok(Vec::new()),
-        Err(e) => Err(e),
+        records => records,
     }
 }
 
@@ -340,6 +351,11 @@ pub fn forget_members(store: &dyn Store, layout: &Layout, device: &str, format: 
     })
 }
 
+/// Whether the record is a removal older than `KEEP_MS` (spec §6.6).
+fn old_removal(member: &Member, now: u64) -> bool {
+    !member.present() && member.event_time().saturating_add(KEEP_MS) < now
+}
+
 /// Forgets, in this device's own file, the elements whose latest event is a
 /// removal older than `KEEP_MS` (spec §6.6): their addings at once, the removal
 /// itself once no other device's file still adds the element (or it would
@@ -355,8 +371,7 @@ pub fn tidy_removals(store: &dyn Store, layout: &Layout, device: &str, format: &
         let still_added = |key: &str| files.iter().filter(|(name, _)| *name != own).any(|(_, records)| records.iter().any(|r| r.key == key && r.present()));
         mine.retain(|m| {
             let Some(latest) = merged.get(&m.key) else { return true };
-            let old_removal = !latest.present() && latest.event_time().saturating_add(KEEP_MS) < now;
-            !old_removal || (!m.present() && still_added(&m.key))
+            !old_removal(latest, now) || (!m.present() && still_added(&m.key))
         });
         if mine.len() == before {
             return Ok(false);
@@ -364,6 +379,90 @@ pub fn tidy_removals(store: &dyn Store, layout: &Layout, device: &str, format: &
         write_own(store, layout, device, format, &mine)?;
         Ok(true)
     })
+}
+
+/// What `merge_set` found.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MergedSet {
+    /// The app's members and the stores' merged, removals included, without
+    /// the old removals that can be forgotten.
+    pub members: HashMap<String, Member>,
+    /// The present members `usable` refused that no later event in `members`
+    /// beats. The app does not use them, but writes them to its own file with
+    /// `members`, or an element only that file holds would be lost.
+    pub unusable: HashMap<String, Member>,
+    /// Per store, by id and in the order given: whether this device's own file
+    /// there already holds `members` and `unusable`, or why the store, or the
+    /// own file in it (`Data`), could not be read.
+    pub stores: Vec<(&'static str, Result<bool, StoreError>)>,
+}
+
+/// Merges a set the app keeps itself (`mine`, removals included) with every
+/// device's file in several stores (spec §6.3). It only reads: the app takes
+/// `members` into its state where its own record is not newer by then, and
+/// writes its own file (`write_own`), from the state after that and
+/// `unusable`, to each store whose answer is `Ok(false)`.
+///
+/// `usable` says whether this version of the app can use a present member; one
+/// it cannot never displaces one it can. A removal older than `KEEP_MS` is left
+/// out only when every file in every store given was read and nothing, `mine`
+/// and refused members included, still adds the element (spec §6.6).
+pub fn merge_set(
+    stores: &[&dyn Store],
+    layout: &Layout,
+    device: &str,
+    format: &dyn Format<Member>,
+    mine: &[Member],
+    usable: &dyn Fn(&Member) -> bool,
+    now: u64,
+) -> MergedSet {
+    let own = layout.own(device);
+    let mut records = mine.to_vec();
+    // With no store given, nothing says who else still adds an element.
+    let mut all_read = !stores.is_empty();
+    let mut own_files = Vec::new();
+    for store in stores {
+        let mut own_file = Ok(Vec::new());
+        match every_file(*store, layout, format) {
+            Ok(files) => {
+                for (name, file) in files {
+                    all_read &= file.is_ok();
+                    records.extend(file.iter().flatten().cloned());
+                    // An own file that went after the listing is an empty one.
+                    if name == own && !matches!(&file, Err(e) if e.kind == Kind::NotFound) {
+                        own_file = file;
+                    }
+                }
+            }
+            Err(e) => {
+                all_read = false;
+                own_file = Err(e);
+            }
+        }
+        own_files.push((store.id(), own_file));
+    }
+
+    let still_added: HashSet<String> = records.iter().filter(|m| m.present()).map(|m| m.key.clone()).collect();
+    let (accepted, refused): (Vec<_>, Vec<_>) = records.into_iter().partition(|m| !m.present() || usable(m));
+    let mut members = merge_members(accepted);
+    let mut unusable = merge_members(refused);
+    unusable.retain(|key, m| members.get(key).is_none_or(|have| m.beats(have)));
+    if all_read {
+        members.retain(|key, m| still_added.contains(key) || !old_removal(m, now));
+    }
+
+    // Compared as the format keeps them: a field it drops is no difference.
+    // Records it cannot write are in no file; `write_own` says why.
+    let result: Vec<Member> = members.values().chain(unusable.values()).cloned().collect();
+    let expected = format.render(&result).and_then(|bytes| format.parse(&bytes)).ok().map(in_order);
+    let stores = own_files.into_iter().map(|(id, file)| (id, file.map(|held| expected.as_ref() == Some(&in_order(held))))).collect();
+    MergedSet { members, unusable, stores }
+}
+
+/// Members by key, then by which wins, to compare files whatever their order.
+fn in_order(mut members: Vec<Member>) -> Vec<Member> {
+    members.sort_by(|a, b| (&a.key, a.event_time(), !a.present(), &a.device).cmp(&(&b.key, b.event_time(), !b.present(), &b.device)));
+    members
 }
 
 /// Records a member in this device's own file: read, replaced by key, written.
@@ -557,7 +656,6 @@ mod matrix {
     use rand::seq::SliceRandom;
     use rand::{RngExt, SeedableRng};
     use serde_json::json;
-    use std::collections::HashSet;
 
     const DEVICES: [&str; 3] = ["pc", "phone", "tablet"];
     const KEYS: [&str; 4] = ["a", "b", "c", "d"];
@@ -664,6 +762,148 @@ mod matrix {
         store.plant("book-fp-a.epub", b"bytes");
         store.fail(Op::Get, Kind::Offline);
         assert_eq!(download_blob(&store, "book-fp-a.epub", |_| true).unwrap_err().kind, Kind::Offline);
+    }
+
+    const NOW: u64 = 2 * KEEP_MS;
+
+    fn books() -> Layout {
+        Layout::of("books")
+    }
+
+    /// `merge_set` on the pc, for an app that cannot use a member whose data
+    /// is "new".
+    fn merge_on_pc(stores: &[&dyn Store], mine: &[Member]) -> MergedSet {
+        merge_set(stores, &books(), "pc", &Json, mine, &|m| m.data != json!("new"), NOW)
+    }
+
+    /// Writes what `merge_set` found as the pc's own file.
+    fn write_merged(store: &FakeStore, merged: &MergedSet) {
+        let records: Vec<Member> = merged.members.values().chain(merged.unusable.values()).cloned().collect();
+        write_own(store, &books(), "pc", &Json, &records).unwrap();
+    }
+
+    fn unusable(key: &str, added: u64, device: &str) -> Member {
+        Member { data: json!("new"), ..member(key, added, None, device) }
+    }
+
+    #[test]
+    fn a_set_merges_with_every_store_and_says_which_own_files_are_behind() {
+        let (nas, cloud) = (FakeStore::new(), FakeStore::new());
+        write_own(&nas, &books(), "phone", &Json, &[member("a", NOW, None, "phone")]).unwrap();
+        write_own(&cloud, &books(), "tablet", &Json, &[member("b", NOW, None, "tablet"), member("mine", 1, Some(NOW), "tablet")]).unwrap();
+        let mine = [member("mine", 1, None, "pc"), member("c", NOW, None, "pc")];
+        let writes = (nas.writes(), cloud.writes());
+        let merged = merge_on_pc(&[&nas, &cloud], &mine);
+        assert_eq!((nas.writes(), cloud.writes()), writes, "it only reads");
+        assert_eq!(merged.members.len(), 4);
+        assert!(!merged.members["mine"].present(), "removed on the tablet since");
+        assert_eq!(merged.stores, [("fake", Ok(false)), ("fake", Ok(false))]);
+        write_merged(&nas, &merged);
+        let mine: Vec<Member> = merged.members.values().cloned().collect();
+        let again = merge_on_pc(&[&nas, &cloud], &mine);
+        assert_eq!(again.members, merged.members);
+        assert_eq!(again.stores, [("fake", Ok(true)), ("fake", Ok(false))]);
+        assert_eq!(merge_on_pc(&[&FakeStore::new()], &[]).stores, [("fake", Ok(true))], "nothing to write");
+    }
+
+    #[test]
+    fn a_store_that_cannot_be_read_stops_no_other_but_no_removal_is_forgotten() {
+        let (nas, cloud) = (FakeStore::new(), FakeStore::new());
+        write_own(&cloud, &books(), "phone", &Json, &[member("a", NOW, None, "phone")]).unwrap();
+        let mine = [member("x", 1, Some(2), "pc")];
+        nas.fail(Op::List, Kind::Offline);
+        let merged = merge_on_pc(&[&nas, &cloud], &mine);
+        assert!(merged.members["a"].present());
+        assert!(merged.members.contains_key("x"));
+        assert_eq!(merged.stores[0].1.as_ref().unwrap_err().kind, Kind::Offline);
+        assert_eq!(merged.stores[1].1, Ok(false));
+        assert!(!merge_on_pc(&[&nas, &cloud], &mine).members.contains_key("x"), "every store was read");
+        assert!(merge_on_pc(&[], &mine).members.contains_key("x"), "no store was");
+    }
+
+    #[test]
+    fn an_old_removal_stays_while_anything_still_adds_the_element() {
+        let removal = member("x", 1, Some(2), "phone");
+        let adding = member("x", 1, None, "tablet");
+        let store_of = |device: &str, record: &Member| {
+            let store = FakeStore::new();
+            write_own(&store, &books(), device, &Json, std::slice::from_ref(record)).unwrap();
+            store
+        };
+        let removed = store_of("phone", &removal);
+        let kept = |other: &FakeStore, mine: &[Member]| merge_on_pc(&[&removed, other], mine).members.get("x").cloned();
+        let empty = FakeStore::new();
+        assert_eq!(kept(&store_of("tablet", &adding), &[]), Some(removal.clone()), "in the other store");
+        assert_eq!(kept(&store_of("pc", &adding), &[]), Some(removal.clone()), "in the own file");
+        assert_eq!(kept(&empty, std::slice::from_ref(&adding)), Some(removal.clone()), "in the app's state only");
+        assert_eq!(kept(&store_of("tablet", &unusable("x", 1, "tablet")), &[]), Some(removal.clone()), "as a member the app cannot use");
+        assert_eq!(kept(&empty, &[]), None, "nowhere: another device's removal is not taken back");
+        // A removal newer than KEEP_MS stays.
+        assert!(kept(&empty, &[member("x", 1, Some(NOW - KEEP_MS), "pc")]).is_some());
+    }
+
+    #[test]
+    fn a_file_passed_over_may_still_add_the_element_of_an_old_removal() {
+        let store = FakeStore::new();
+        write_own(&store, &books(), "phone", &Json, &[member("a", NOW, None, "phone")]).unwrap();
+        store.plant("books-tablet.json", b"half a fi");
+        let mine = [member("x", 1, Some(2), "pc")];
+        let merged = merge_on_pc(&[&store], &mine);
+        assert!(merged.members["a"].present() && merged.members.contains_key("x"));
+        assert_eq!(merged.stores, [("fake", Ok(false))], "another device's broken file is no failure");
+        store.vanish_after_listing("books-tablet.json");
+        store.plant("books-tablet.json", b"");
+        assert!(merge_on_pc(&[&store], &mine).members.contains_key("x"), "gone after the listing");
+        assert!(!merge_on_pc(&[&store], &mine).members.contains_key("x"));
+    }
+
+    #[test]
+    fn a_broken_own_file_is_said_and_the_rest_of_its_store_still_merges() {
+        let store = FakeStore::new();
+        write_own(&store, &books(), "phone", &Json, &[member("a", NOW, None, "phone")]).unwrap();
+        store.plant("books-pc.json", b"half a fi");
+        let merged = merge_on_pc(&[&store], &[member("x", 1, Some(2), "pc")]);
+        assert_eq!(merged.stores[0].1.as_ref().unwrap_err().kind, Kind::Data);
+        assert!(merged.members["a"].present() && merged.members.contains_key("x"));
+    }
+
+    #[test]
+    fn a_member_the_app_cannot_use_displaces_none_and_is_not_lost() {
+        let store = FakeStore::new();
+        // Only the own file holds "only" and the newer "x": a later version of the app wrote it.
+        write_own(&store, &books(), "pc", &Json, &[unusable("only", 5, "pc"), unusable("x", 9, "pc"), unusable("gone", 5, "pc")]).unwrap();
+        write_own(&store, &books(), "phone", &Json, &[member("x", 5, None, "phone"), member("gone", 5, Some(NOW), "phone")]).unwrap();
+        let merged = merge_on_pc(&[&store], &[]);
+        assert_eq!(merged.members["x"], member("x", 5, None, "phone"));
+        assert!(!merged.members.contains_key("only"));
+        assert_eq!(merged.unusable, HashMap::from([("only".into(), unusable("only", 5, "pc")), ("x".into(), unusable("x", 9, "pc"))]), "a removal beats \"gone\"");
+        assert_eq!(merged.stores, [("fake", Ok(false))]);
+        write_merged(&store, &merged);
+        let again = merge_on_pc(&[&store], &[]);
+        assert_eq!((&again.members, &again.unusable), (&merged.members, &merged.unusable));
+        assert_eq!(again.stores, [("fake", Ok(true))]);
+        assert_eq!(members(&store, &books(), &Json).unwrap().unwrap()["x"].added, 9, "a version that can use it still sees it");
+    }
+
+    #[test]
+    fn a_field_the_format_does_not_keep_does_not_leave_the_own_file_behind() {
+        /// An app's own shape, without the data.
+        struct NoData;
+        impl Format<Member> for NoData {
+            fn parse(&self, bytes: &[u8]) -> Result<Vec<Member>, String> {
+                Json.parse(bytes)
+            }
+            fn render(&self, records: &[Member]) -> Result<Vec<u8>, String> {
+                let bare: Vec<Member> = records.iter().map(|m| Member { data: Value::Null, ..m.clone() }).collect();
+                Json.render(&bare)
+            }
+        }
+        let store = FakeStore::new();
+        let mine = [Member { data: json!("size"), ..member("a", NOW, None, "pc") }];
+        write_own(&store, &books(), "pc", &NoData, &mine).unwrap();
+        let merged = merge_set(&[&store], &books(), "pc", &NoData, &mine, &|_| true, NOW);
+        assert_eq!(merged.members["a"], mine[0], "the app's own record is kept whole");
+        assert_eq!(merged.stores, [("fake", Ok(true))]);
     }
 
     /// A store holding `records` spread at random over the devices' files
