@@ -81,6 +81,9 @@ trait Store: Send + Sync {
     fn revision(&self, path: &str) -> Result<Option<Revision>, StoreError> {   // without reading the file
         Ok(None)                                                                // the store cannot say
     }
+    fn modified(&self, path: &str) -> Result<Option<SystemTime>, StoreError> { // for showing to people only
+        Ok(None)                                                                // the store cannot say
+    }
 }
 
 enum Precondition { None, IfMatch(Revision), IfAbsent }
@@ -105,6 +108,13 @@ such file. By default the store cannot say; WebDAV answers with a stat (`PROPFIN
 the file's metadata (one call). A folder keeps the default. A condition on a kind of revision the store never
 hands out (a `Hash` on a cloud) is `Unsupported`: a mistake in the caller.
 
+`modified(path)` says when the file was last modified, as the store has it (§4.2), without reading the file;
+`None` when the store cannot say, there is no such file, or the time cannot be parsed. It is **for showing to
+people only**, such as next to the question which of two different files to keep (§6.1), also when the app
+cannot open one of them. No pass, merge or condition uses it: stores' clocks differ, some let a client set the
+time, and a later time does not mean newer content. By default the store cannot say, so a store that wraps
+another one answers `None` until it passes the call on.
+
 **Conditional writes.** `Atomic`: the store refuses a write whose condition fails (WebDAV `If-Match`,
 Dropbox `update` with `rev`, OneDrive `If-Match`). `CheckThenWrite`: SyncKit reads the revision right before
 the write (Google Drive). `ContentOnly`: a folder — SyncKit compares the content hash before the replace.
@@ -122,6 +132,18 @@ per-device files (classes B, C, D) use it. None of SyncKit's stores is `None`; a
 | **Google Drive** | SyncKit's own client (ureq); OpenDAL `gdrive` later, optional | `headRevisionId` (it moves with the content only; `version` moves with metadata and sharing too) | `CheckThenWrite`: `IfMatch` finds the file by name and reads its revision by id right before the update (a search may lag; a read by id does not), so a write by another device in that moment is not caught (as on a folder, §6.1), and Drive keeps the revision it replaced in the file's history; `IfAbsent` creates, then looks again, and if an older file with the name shows, the one just made is deleted and the answer is `Changed` (the oldest wins); a search that does not show the other device's file yet lets both stand, and the oldest wins from then on. A download reads the revision before (with the lookup) and after it, and is made again if it moved | flat, in one of two places the app picks: the hidden app-data folder (`GoogleDrive::new`, scope `drive.appdata`), or a visible folder of the app's own (`GoogleDrive::in_folder`, scope `drive.file`) that other programs can open the files in. Duplicate names: the oldest file wins. The visible folder is found by name anywhere in the Drive (the login sees only what the app made, so a folder the person moved is still the app's) and made at the top by the first write, never by a read; two folders with the name (two devices making it at once) are both searched, and new files go to the oldest (an empty one a device made in that race is deleted). The folders found are kept in memory; a listing, and a lookup that finds nothing, look them up again, so a device that has not listed since another folder appeared may write to the copy of a name it found before until its next listing. Folders inside the app's folder are not files. Shared drives are not searched. A file another program replaced as a new file is not the app's, so the store does not see it |
 | **OneDrive** | SyncKit's own client (ureq); OpenDAL `onedrive` later, optional | `eTag` (it also moves on metadata changes; a spurious `Changed` costs class A only a read, and `cTag` is not taken by `If-Match`) | `Atomic`: `IfMatch` is `If-Match` on the file found by name, written by its id, so a file deleted meanwhile is never made again (`412`, or a file gone, is `Changed`), `IfAbsent` a create with `conflictBehavior=fail` (`409` is `Changed`). A download reads the item before and after it (the bytes come from a short-lived https address that does not name the revision), and is made again if the `eTag` moved | the app's folder, flat; a new refresh token on every refresh is kept; names with `"*:<>?|` get `_` |
 | **Platform document** (`document`) | `DocumentStore` over the app's `Document` (§4.6) | `Hash` | `ContentOnly`: a read right before the replace; `IfAbsent` holds while the document is gone or empty | one file; see §4.6 |
+
+**The time a file was last modified** (`modified`, §4.1) is the store's own where it also keeps one a client
+declared, and costs one metadata request:
+
+| Store | From |
+|---|---|
+| WebDAV | `getlastmodified`, from a `PROPFIND` of SyncKit's own, depth 0 (OpenDAL's stat fails on a time it cannot parse); `None` when the server leaves it out |
+| Folder | the file system's modification time, from a stat |
+| Dropbox | `server_modified` from `get_metadata`, not `client_modified` |
+| Google Drive | `modifiedTime`, from the lookup by name, so it is of the same file `get` reads |
+| OneDrive | the item's `lastModifiedDateTime`, not the one in `fileSystemInfo` |
+| Platform document | `None`: the app holds the document and can ask its platform |
 
 **The clouds' clients** are SyncKit's own (ureq, rustls on ring) and follow the same rules:
 

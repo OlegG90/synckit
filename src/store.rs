@@ -2,6 +2,7 @@
 //! underneath. Paths are relative to the store's root, with `/` between parts.
 
 use crate::error::StoreError;
+use std::time::SystemTime;
 
 /// What a store says identifies a version of a file.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -116,6 +117,14 @@ pub trait Store: Send + Sync {
     /// reading the file; `None` when the store cannot say, or there is no such
     /// file. By default the store cannot say, and the file is read.
     fn revision(&self, path: &str) -> Result<Option<Revision>, StoreError> {
+        let _ = path;
+        Ok(None)
+    }
+    /// When the file at `path` was last modified, as the store says; `None`
+    /// when the store cannot say, or there is no such file. For showing to
+    /// people only: stores' clocks differ, some let a client set the time, and
+    /// a later time does not mean newer content. Nothing is ever decided by it.
+    fn modified(&self, path: &str) -> Result<Option<SystemTime>, StoreError> {
         let _ = path;
         Ok(None)
     }

@@ -20,7 +20,7 @@ use opendal::{services, Operator};
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 /// What the name of a write's temporary folder begins with, inside the folder.
 /// Each write has its own: one that was shared could be tidied away by another
@@ -256,6 +256,17 @@ impl Store for Folder {
     fn quota(&self) -> Result<Option<Quota>, StoreError> {
         Ok(None)
     }
+
+    /// The file system's modification time, from a stat.
+    fn modified(&self, path: &str) -> Result<Option<SystemTime>, StoreError> {
+        let op = self.operator()?;
+        let path = path.to_string();
+        match run(async move { op.stat(&path).await.map_err(Folder::error("stat")) }) {
+            Ok(metadata) => Ok(metadata.last_modified().filter(|_| metadata.is_file()).map(SystemTime::from)),
+            Err(e) if e.kind == Kind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -283,6 +294,19 @@ mod tests {
         assert_eq!(store.get("positions-pc.json").unwrap_err().kind, Kind::NotFound);
         store.delete("positions-pc.json", Precondition::None).unwrap();
         assert!(dir.path().join("books/book-fp-A.epub").is_file());
+    }
+
+    #[test]
+    fn a_files_time_is_the_file_systems() {
+        let (dir, store) = folder();
+        assert_eq!(store.modified("a.json"), Ok(None), "no such file");
+        store.put("sub/a.json", b"a", Precondition::None).unwrap();
+        let time = SystemTime::UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+        std::fs::File::options().write(true).open(dir.path().join("sub/a.json")).unwrap().set_modified(time).unwrap();
+        assert_eq!(store.modified("sub/a.json"), Ok(Some(time)));
+        assert_eq!(store.modified("sub"), Ok(None), "a folder is no file");
+        drop(dir);
+        assert_eq!(store.modified("sub/a.json").unwrap_err().kind, Kind::Offline);
     }
 
     #[test]

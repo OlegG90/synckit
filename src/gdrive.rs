@@ -12,6 +12,7 @@ use crate::oauth::{self, Provider};
 use crate::platform::Platform;
 use crate::store::{self, Caps, Conditional, Entry, Precondition, Quota, Revision, Store};
 use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
 
 const LABEL: &str = "Google Drive";
 const API: &str = "https://www.googleapis.com";
@@ -193,9 +194,8 @@ impl GoogleDrive {
         let Some(q) = self.within(folders, &name_query(name)) else {
             return Ok(Vec::new());
         };
-        let page = self.search(&q, "files(id,headRevisionId)", limit, None)?;
-        let files = page["files"].as_array().into_iter().flatten();
-        Ok(files.filter_map(|file| Some(DriveFile { id: file["id"].as_str()?.to_string(), head: revision_of(file).ok() })).collect())
+        let page = self.search(&q, "files(id,headRevisionId,modifiedTime)", limit, None)?;
+        Ok(page["files"].as_array().into_iter().flatten().filter_map(DriveFile::from_metadata).collect())
     }
 
     /// A file's revision now, by its id; `None` when it is gone or trashed.
@@ -258,10 +258,19 @@ impl GoogleDrive {
     }
 }
 
-/// A file found by its name: its id and its revision, if Drive named it.
+/// A file found by its name: its id, and its revision and the time it was last
+/// modified, if Drive named them.
 struct DriveFile {
     id: String,
     head: Option<Revision>,
+    modified: Option<SystemTime>,
+}
+
+impl DriveFile {
+    /// The file a search's answer describes; `None` without an id.
+    fn from_metadata(file: &serde_json::Value) -> Option<DriveFile> {
+        Some(DriveFile { id: file["id"].as_str()?.to_string(), head: revision_of(file).ok(), modified: cloud::time_in(file, "modifiedTime") })
+    }
 }
 
 /// The revision in a file's metadata: its `headRevisionId`, which moves with
@@ -422,6 +431,11 @@ impl Store for GoogleDrive {
     /// The revision the lookup by name names, without reading the file.
     fn revision(&self, path: &str) -> Result<Option<Revision>, StoreError> {
         Ok(self.find_file(path)?.and_then(|file| file.head))
+    }
+
+    /// The `modifiedTime` the lookup by name names: of the same file `get` reads.
+    fn modified(&self, path: &str) -> Result<Option<SystemTime>, StoreError> {
+        Ok(self.find_file(path)?.and_then(|file| file.modified))
     }
 
     fn quota(&self) -> Result<Option<Quota>, StoreError> {
@@ -636,6 +650,21 @@ mod tests {
         let (bytes, revision) = drive.get("db.kdbx").unwrap();
         assert_eq!((bytes, revision), (b"abc".to_vec(), Revision::Strong("r-f".into())));
         assert_eq!(drive.revision("db.kdbx").unwrap(), Some(Revision::Strong("r-f".into())));
+    }
+
+    #[test]
+    fn a_files_time_is_the_one_of_the_file_read() {
+        let (drive, log) = fake_drive(|seen| match seen.q.contains("name = 'db.kdbx'") {
+            _ if is_folder_search(seen) => files(&["n"]),
+            true => (200, r#"{"files": [{"id": "older", "modifiedTime": "2020-09-13T12:26:40.123Z"}, {"id": "younger", "modifiedTime": "2021-01-01T00:00:00Z"}]}"#.into()),
+            false if seen.q.contains("name = 'garbled'") => (200, r#"{"files": [{"id": "f", "modifiedTime": "yesterday"}]}"#.into()),
+            false => files(&[]),
+        });
+        let time = SystemTime::UNIX_EPOCH + std::time::Duration::from_millis(1_600_000_000_123);
+        assert_eq!(drive.modified("db.kdbx"), Ok(Some(time)));
+        assert_eq!(drive.modified("garbled"), Ok(None));
+        assert_eq!(drive.modified("missing"), Ok(None));
+        assert!(log.lock().unwrap().iter().any(|seen| seen.fields.contains("modifiedTime")));
     }
 
     #[test]

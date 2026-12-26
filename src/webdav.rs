@@ -13,9 +13,9 @@ use crate::http;
 use crate::runtime::run;
 use crate::secret::Secret;
 use crate::store::{self, sha256_hex, Caps, Conditional, Entry, Precondition, Quota, Revision, Store};
-use opendal::raw::{normalize_root, percent_decode_path, percent_encode_path};
+use opendal::raw::{normalize_root, percent_decode_path, percent_encode_path, Timestamp};
 use opendal::{services, Operator};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 /// How long a weak tag is given to settle before it is asked again.
 const SETTLE: Duration = Duration::from_millis(1500);
@@ -149,6 +149,12 @@ impl WebDav {
             Precondition::IfAbsent => Some(("If-None-Match", "*".to_string())),
             Precondition::IfMatch(revision) => Some(("If-Match", self.strong_tag(path, revision)?)),
         })
+    }
+
+    /// A `PROPFIND` of SyncKit's own, depth 0, for these properties.
+    fn propfind(&self, path: &str, props: &str) -> Result<http::Reply, StoreError> {
+        let body = format!(r#"<?xml version="1.0" encoding="utf-8"?><D:propfind xmlns:D="DAV:"><D:prop>{props}</D:prop></D:propfind>"#);
+        self.send("PROPFIND", path, &[("Depth", "0"), ("Content-Type", "application/xml")], body.as_bytes())
     }
 
     /// Makes the folders a file needs, the root among them.
@@ -296,8 +302,7 @@ impl Store for WebDav {
     }
 
     fn quota(&self) -> Result<Option<Quota>, StoreError> {
-        let body = br#"<?xml version="1.0" encoding="utf-8"?><D:propfind xmlns:D="DAV:"><D:prop><D:quota-used-bytes/><D:quota-available-bytes/></D:prop></D:propfind>"#;
-        let reply = self.send("PROPFIND", "", &[("Depth", "0"), ("Content-Type", "application/xml")], body)?;
+        let reply = self.propfind("", "<D:quota-used-bytes/><D:quota-available-bytes/>")?;
         if reply.status != 207 {
             return Err(http::from_reply("WebDAV quota", &reply));
         }
@@ -307,16 +312,43 @@ impl Store for WebDav {
             _ => None,
         })
     }
+
+    /// The file's `getlastmodified`. SyncKit asks for it itself: OpenDAL's
+    /// stat fails on a time it cannot parse.
+    fn modified(&self, path: &str) -> Result<Option<SystemTime>, StoreError> {
+        let reply = self.propfind(path, "<D:getlastmodified/><D:resourcetype/>")?;
+        match reply.status {
+            207 => {}
+            404 => return Ok(None),
+            _ => return Err(http::from_reply("WebDAV stat", &reply)),
+        }
+        let xml = String::from_utf8_lossy(&reply.body);
+        // A folder by that name is no file.
+        if inside(&xml, "resourcetype").is_some_and(|kind| kind.contains("collection")) {
+            return Ok(None);
+        }
+        let time = inside(&xml, "getlastmodified").and_then(|time| Timestamp::parse_rfc2822(time).ok());
+        Ok(time.map(SystemTime::from))
+    }
 }
 
-/// The number inside the first `<…:name>` element of a PROPFIND answer, whatever
-/// its namespace prefix.
+/// What the first `<…:name>` element of a PROPFIND answer holds, whatever its
+/// namespace prefix and attributes; `None` when there is none, or it is
+/// written as empty (`<…:name/>`).
+fn inside<'a>(xml: &'a str, name: &str) -> Option<&'a str> {
+    // The name whole, after `<` or a prefix's `:`, not a part of a longer one.
+    let whole = |at: usize| xml[..at].ends_with(['<', ':']) && xml[at + name.len()..].starts_with(|c: char| c == '>' || c.is_ascii_whitespace());
+    let start = xml.match_indices(name).map(|(at, _)| at).find(|&at| whole(at))? + name.len();
+    let (attributes, rest) = xml[start..].split_once('>')?;
+    match attributes.ends_with('/') {
+        true => None,
+        false => Some(rest[..rest.find("</")?].trim()),
+    }
+}
+
+/// The number inside the first `<…:name>` element of a PROPFIND answer.
 fn number_in(xml: &str, name: &str) -> Option<u64> {
-    let tag = format!("{name}>");
-    // The name whole, after `<` or a prefix's `:`, not the end of a longer one.
-    let start = xml.match_indices(&tag).map(|(at, _)| at).find(|&at| xml[..at].ends_with(['<', ':']))? + tag.len();
-    let end = start + xml[start..].find('<')?;
-    xml[start..end].trim().parse().ok()
+    inside(xml, name)?.parse().ok()
 }
 
 #[cfg(test)]
@@ -422,6 +454,33 @@ mod tests {
         store.put("db.kdbx", b"one", Precondition::None).unwrap();
         let (_, read) = store.get("db.kdbx").unwrap();
         assert_eq!(store.revision("db.kdbx"), Ok(Some(read)));
+    }
+
+    #[test]
+    fn a_files_time_is_the_servers() {
+        let (dir, address) = serve();
+        let store = store(&address);
+        assert_eq!(store.modified("Книга 1.json"), Ok(None), "no such file");
+        store.put("Книга 1.json", b"{}", Precondition::None).unwrap();
+        let time = SystemTime::UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+        std::fs::File::options().write(true).open(dir.path().join("sync/Книга 1.json")).unwrap().set_modified(time).unwrap();
+        assert_eq!(store.modified("Книга 1.json"), Ok(Some(time)));
+        std::fs::create_dir(dir.path().join("sync/sub")).unwrap();
+        assert_eq!(store.modified("sub"), Ok(None), "a folder is no file");
+    }
+
+    #[test]
+    fn a_time_the_server_leaves_out_or_garbles_is_none() {
+        let answering = |props: &'static str| {
+            let xml = format!(r#"<d:multistatus xmlns:d="DAV:"><d:response><d:propstat><d:prop><d:resourcetype/>{props}</d:prop></d:propstat></d:response></d:multistatus>"#);
+            store(&crate::http::tests::serve(move |_| crate::http::tests::respond(207, "", &xml))).modified("a.json")
+        };
+        for props in ["", "<d:getlastmodified/>", "<d:getlastmodified></d:getlastmodified>", "<d:getlastmodified>yesterday</d:getlastmodified>"] {
+            assert_eq!(answering(props), Ok(None), "{props}");
+        }
+        let time = SystemTime::UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+        assert_eq!(answering(r#"<d:getlastmodified b:dt="dateTime.rfc1123">Sun, 13 Sep 2020 12:26:40 GMT</d:getlastmodified>"#), Ok(Some(time)));
+        assert_eq!(store(&refusing(401)).modified("a.json").unwrap_err().kind, Kind::SignIn);
     }
 
     #[test]
