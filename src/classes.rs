@@ -371,15 +371,16 @@ pub fn tidy_removals(store: &dyn Store, layout: &Layout, device: &str, format: &
         // A broken own file stops here: it is never written over.
         let mut mine = own_members(store, layout, device, format)?;
         let before = mine.len();
-        let merged = merge_members(files.iter().flat_map(|(_, records)| records.iter().flatten().cloned()));
-        let own = layout.own(device);
+        // The own file counts even when a listing that lags leaves it out.
+        let merged = merge_members(files.iter().flat_map(|(_, records)| records.iter().flatten()).chain(&mine).cloned());
         // A file passed over may still add any element.
-        let may_be_added = |key: &str| {
-            files.iter().filter(|(name, _)| *name != own).any(|(_, records)| records.as_ref().map_or(true, |records| records.iter().any(|r| r.key == key && r.present())))
-        };
+        let all_read = files.iter().all(|(_, records)| records.is_ok());
+        let own = layout.own(device);
+        let others = files.iter().filter(|(name, _)| *name != own).flat_map(|(_, records)| records.iter().flatten());
+        let still_added: HashSet<&str> = others.filter(|r| r.present()).map(|r| r.key.as_str()).collect();
         mine.retain(|m| {
             let Some(latest) = merged.get(&m.key) else { return true };
-            !old_removal(latest, now) || (!m.present() && may_be_added(&m.key))
+            !old_removal(latest, now) || (!m.present() && (!all_read || still_added.contains(m.key.as_str())))
         });
         if mine.len() == before {
             return Ok(false);
@@ -894,6 +895,16 @@ mod matrix {
         assert!(!tidy("pc"), "so may one gone after the listing");
         assert!(tidy("pc") && tidy("phone"), "every file was read");
         assert!(members(&store, &books(), &Json).unwrap().unwrap().is_empty());
+    }
+
+    #[test]
+    fn tidying_keeps_a_new_adding_the_listing_does_not_show_yet() {
+        let store = FakeStore::new();
+        write_own(&store, &books(), "phone", &Json, &[member("x", 1, Some(2), "phone")]).unwrap();
+        write_own(&store, &books(), "pc", &Json, &[member("x", NOW, None, "pc")]).unwrap();
+        store.leave_out_of_listing("books-pc.json");
+        assert!(!tidy_removals(&store, &books(), "pc", &Json, NOW).unwrap());
+        assert!(members(&store, &books(), &Json).unwrap().unwrap()["x"].present());
     }
 
     #[test]

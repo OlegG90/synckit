@@ -558,7 +558,9 @@ An app's existing files keep working. A dataset's **layout** (`Layout { prefix, 
 from the app. Per-device files released before the app used SyncKit keep their names and shapes through the
 app's own layout and format over registers and members; blobs named `<prefix>-<fingerprint>-<name>` match
 class D. A legacy file (one all devices shared) is the layout's `legacy`: read after every device's file,
-never written. SyncKit never renames or reshapes a file an app has already released.
+never written. SyncKit never renames or reshapes a file an app has already released. No other file in the
+folder may fit a dataset's prefix and suffix (`books` and `books-tags` as SyncKit's own layouts do): it would
+be read as one more device's file.
 
 ### 6.6 Devices that are gone, and old removals
 
@@ -577,10 +579,10 @@ new id, and its files are read on every merge from then on.
   them in its own state too, or its next write would drop them. A forgotten device that comes back
   writes its files again; what it held meanwhile lives on in this device's file.
 - **Old removals go silently.** `tidy_removals` forgets, in this device's own file, an element whose latest
-  event is a removal older than `KEEP_MS`: its addings at once, the removal once every other device's file
-  was read and none still adds the element (or it would come back). Every device does it, so the element
-  leaves every file. A broken file of another device is passed over, but then no removal is forgotten: it may
-  still add the element.
+  event is a removal older than `KEEP_MS`: its addings at once, the removal once every other file of
+  the dataset, the legacy one included, was read and none still adds the element (or it would come back).
+  Every device does it, so the element leaves every file. A file that is broken, too big or gone after the
+  listing is passed over, but then no removal is forgotten: it may still add the element.
   A device away longer than `KEEP_MS` that still holds an adding brings the element back; that is accepted.
   An app that writes its own file whole from its state uses `merge_set` (§6.3) instead, or its next write
   puts the removal back. `merge_set` leaves an old removal out of its result only when at least one store was
