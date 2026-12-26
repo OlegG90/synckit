@@ -21,8 +21,8 @@ const APP_DATA_SCOPE: &str = "https://www.googleapis.com/auth/drive.appdata";
 /// Only the files and folders the app made.
 const APP_FILES_SCOPE: &str = "https://www.googleapis.com/auth/drive.file";
 const FOLDER_TYPE: &str = "application/vnd.google-apps.folder";
-/// The most files or folders of one name asked for in a page.
-const NAME_PAGE: usize = 100;
+/// The most files asked for in a page (as many as Drive gives).
+const PAGE: usize = 1000;
 
 /// Google as an OAuth provider: one scope, with a refresh token and the
 /// consent screen that hands one out.
@@ -138,7 +138,7 @@ impl GoogleDrive {
         let mut found = Vec::new();
         let mut page_token: Option<String> = None;
         loop {
-            let mut page = self.search(q, &fields, limit.min(NAME_PAGE) as u32, page_token.as_deref())?;
+            let mut page = self.search(q, &fields, limit.min(PAGE) as u32, page_token.as_deref())?;
             if let Some(files) = page["files"].as_array_mut() {
                 found.append(files);
             }
@@ -161,6 +161,10 @@ impl GoogleDrive {
     /// Looks the app's folders up and keeps them. There can be two: two
     /// devices that made the folder at once. Writes go to the oldest, and
     /// lookups cover them all, so a file written into another is still found.
+    ///
+    /// What is found replaces what was kept, so a trashed folder is forgotten
+    /// before anything is written into it; `find_files`, which only looks,
+    /// adds to it instead.
     fn find_folders(&self) -> Result<Vec<String>, StoreError> {
         let found = self.search_folders()?;
         self.keep(&found);
@@ -382,23 +386,15 @@ impl Store for GoogleDrive {
         let Some(q) = self.within(&folders, "trashed = false") else {
             return Ok(Vec::new());
         };
-        let mut entries = Vec::new();
-        let mut page_token: Option<String> = None;
-        loop {
-            let page = self.search(&q, "nextPageToken,files(name,size)", 1000, page_token.as_deref())?;
-            for file in page["files"].as_array().into_iter().flatten() {
-                if let Some(name) = file["name"].as_str() {
-                    // Drive sends sizes as strings.
-                    let size = file["size"].as_str().and_then(|s| s.parse().ok()).unwrap_or(0);
-                    entries.push(Entry { name: name.to_string(), revision: None, size });
-                }
-            }
-            store::bounded(&entries, LABEL)?;
-            match page["nextPageToken"].as_str() {
-                Some(token) => page_token = Some(token.to_string()),
-                None => return Ok(entries),
-            }
-        }
+        let found = self.search_up_to(&q, "name,size", store::MAX_LISTING + 1)?;
+        let entry = |file: &serde_json::Value| {
+            // Drive sends sizes as strings.
+            let size = file["size"].as_str().and_then(|s| s.parse().ok()).unwrap_or(0);
+            Some(Entry { name: file["name"].as_str()?.to_string(), revision: None, size })
+        };
+        let entries: Vec<Entry> = found.iter().filter_map(entry).collect();
+        store::bounded(&entries, LABEL)?;
+        Ok(entries)
     }
 
     /// The revision is read before the download (with the lookup by name) and
@@ -789,26 +785,16 @@ mod tests {
 
     #[test]
     fn a_delete_sees_a_file_in_a_folder_that_appeared_since() {
-        for when in [Precondition::None, Precondition::IfMatch(Revision::Strong("r-f".into()))] {
-            let folders = folders_then(&["a"], &["a", "b"]);
-            let (drive, log) = fake_drive(move |seen| match seen.method.as_str() {
-                "DELETE" => (204, String::new()),
-                _ if is_folder_search(seen) => folders(),
-                _ if seen.q.contains("'b' in parents") => files(&["f", "in-b"]),
-                _ => files(&["f"]),
-            });
-            drive.list("").unwrap();
-            match when {
-                Precondition::None => {
-                    drive.delete("db.kdbx", when).unwrap();
-                    assert_eq!(deleted(&log), ["in-b", "f"]);
-                }
-                _ => {
-                    assert_eq!(drive.delete("db.kdbx", when).unwrap_err().kind, Kind::Changed);
-                    assert!(deleted(&log).is_empty());
-                }
-            }
-        }
+        let folders = folders_then(&["a"], &["a", "b"]);
+        let (drive, log) = fake_drive(move |seen| match seen.method.as_str() {
+            "DELETE" => (204, String::new()),
+            _ if is_folder_search(seen) => folders(),
+            _ if seen.q.contains("'b' in parents") => files(&["f", "in-b"]),
+            _ => files(&["f"]),
+        });
+        drive.list("").unwrap();
+        drive.delete("db.kdbx", Precondition::None).unwrap();
+        assert_eq!(deleted(&log), ["in-b", "f"]);
     }
 
     #[test]

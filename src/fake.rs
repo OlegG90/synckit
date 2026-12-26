@@ -185,6 +185,7 @@ impl Store for FakeStore {
             .collect();
         for path in std::mem::take(&mut state.vanish) {
             state.files.remove(&path);
+            state.younger.remove(&path);
         }
         Ok(entries)
     }
