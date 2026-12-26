@@ -363,20 +363,24 @@ fn old_removal(member: &Member, now: u64) -> bool {
 
 /// Forgets, in this device's own file, the elements whose latest event is a
 /// removal older than `KEEP_MS` (spec §6.6): their addings at once, the removal
-/// itself once no other device's file still adds the element (or it would
-/// come back). True when the file changed.
+/// itself once every other device's file was read and none still adds the
+/// element (or it would come back). True when the file changed.
 pub fn tidy_removals(store: &dyn Store, layout: &Layout, device: &str, format: &dyn Format<Member>, now: u64) -> Result<bool, StoreError> {
     changing_own(store, layout, device, || {
-        let files = per_file(store, layout, format)?;
+        let files = every_file(store, layout, format)?;
         // A broken own file stops here: it is never written over.
         let mut mine = own_members(store, layout, device, format)?;
         let before = mine.len();
-        let merged = merge_members(files.iter().flat_map(|(_, records)| records.iter().cloned()));
+        // The own file counts even when a listing that lags leaves it out.
+        let merged = merge_members(files.iter().flat_map(|(_, records)| records.iter().flatten()).chain(&mine).cloned());
+        // A file passed over may still add any element.
+        let all_read = files.iter().all(|(_, records)| records.is_ok());
         let own = layout.own(device);
-        let still_added = |key: &str| files.iter().filter(|(name, _)| *name != own).any(|(_, records)| records.iter().any(|r| r.key == key && r.present()));
+        let others = files.iter().filter(|(name, _)| *name != own).flat_map(|(_, records)| records.iter().flatten());
+        let still_added: HashSet<&str> = others.filter(|r| r.present()).map(|r| r.key.as_str()).collect();
         mine.retain(|m| {
             let Some(latest) = merged.get(&m.key) else { return true };
-            !old_removal(latest, now) || (!m.present() && still_added(&m.key))
+            !old_removal(latest, now) || (!m.present() && (!all_read || still_added.contains(m.key.as_str())))
         });
         if mine.len() == before {
             return Ok(false);
@@ -875,6 +879,32 @@ mod matrix {
         store.plant("books-tablet.json", b"");
         assert!(merge_on_pc(&[&store], &mine).members.contains_key("x"), "gone after the listing");
         assert!(!merge_on_pc(&[&store], &mine).members.contains_key("x"));
+    }
+
+    #[test]
+    fn tidying_keeps_an_old_removal_while_a_file_is_passed_over() {
+        let store = FakeStore::new();
+        write_own(&store, &books(), "pc", &Json, &[member("x", 1, Some(2), "pc"), member("y", 1, None, "pc")]).unwrap();
+        write_own(&store, &books(), "phone", &Json, &[member("y", 1, Some(2), "phone")]).unwrap();
+        store.plant("books-tablet.json", b"half a fi");
+        let tidy = |device: &str| tidy_removals(&store, &books(), device, &Json, NOW).unwrap();
+        assert!(tidy("pc"), "an adding older than the removal goes at once");
+        assert_eq!(own_members(&store, &books(), "pc", &Json).unwrap(), [member("x", 1, Some(2), "pc")]);
+        assert!(!tidy("pc") && !tidy("phone"), "the broken file may still add them");
+        store.vanish_after_listing("books-tablet.json");
+        assert!(!tidy("pc"), "so may one gone after the listing");
+        assert!(tidy("pc") && tidy("phone"), "every file was read");
+        assert!(members(&store, &books(), &Json).unwrap().unwrap().is_empty());
+    }
+
+    #[test]
+    fn tidying_keeps_a_new_adding_the_listing_does_not_show_yet() {
+        let store = FakeStore::new();
+        write_own(&store, &books(), "phone", &Json, &[member("x", 1, Some(2), "phone")]).unwrap();
+        write_own(&store, &books(), "pc", &Json, &[member("x", NOW, None, "pc")]).unwrap();
+        store.leave_out_of_listing("books-pc.json");
+        assert!(!tidy_removals(&store, &books(), "pc", &Json, NOW).unwrap());
+        assert!(members(&store, &books(), &Json).unwrap().unwrap()["x"].present());
     }
 
     #[test]

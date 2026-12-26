@@ -35,6 +35,8 @@ struct State {
     /// Files the next listing names, as if another device deleted them
     /// right after it.
     vanish: Vec<String>,
+    /// Files the next listing does not name yet, though they are there.
+    unlisted: Vec<String>,
     /// Every write and delete that reached the files.
     writes: Vec<String>,
     /// How many files were read.
@@ -103,6 +105,12 @@ impl FakeStore {
     /// gone after it.
     pub fn vanish_after_listing(&self, path: &str) {
         self.state().vanish.push(path.to_string());
+    }
+
+    /// The next listing, of any folder, leaves `path` out, as one that lags
+    /// behind a write does.
+    pub fn leave_out_of_listing(&self, path: &str) {
+        self.state().unlisted.push(path.to_string());
     }
 
     /// Every write from now answers with a weak tag.
@@ -174,10 +182,12 @@ impl Store for FakeStore {
     fn list(&self, dir: &str) -> Result<Vec<Entry>, StoreError> {
         let mut state = self.state();
         state.fault(Op::List)?;
+        let unlisted = std::mem::take(&mut state.unlisted);
         let prefix = if dir.is_empty() { String::new() } else { format!("{}/", dir.trim_end_matches('/')) };
         let entries = state
             .files
             .iter()
+            .filter(|(path, _)| !unlisted.contains(path))
             .filter_map(|(path, (bytes, revision))| {
                 let name = path.strip_prefix(&prefix)?;
                 (!name.contains('/')).then(|| Entry { name: name.to_string(), revision: Some(tag(*revision)), size: bytes.len() as u64 })
