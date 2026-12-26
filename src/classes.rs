@@ -441,24 +441,20 @@ pub fn merge_set(
     let mut all_read = !stores.is_empty();
     let mut own_files = Vec::new();
     for store in stores {
-        // The records in the own file, or why it is broken.
-        let mut own_file = Ok(Ok(Vec::new()));
-        match every_file(*store, layout, format) {
-            Ok(files) => {
-                for (name, file) in files {
-                    all_read &= file.is_ok();
-                    records.extend(file.iter().flatten().cloned());
-                    // An own file that went after the listing is an empty one.
-                    if name == own && !matches!(&file, Err(e) if e.kind == Kind::NotFound) {
-                        own_file = Ok(file);
-                    }
+        // Why the store can't be read, or the own file's records or why it is broken.
+        let own_file = every_file(*store, layout, format).map(|files| {
+            let mut held = Ok(Vec::new());
+            for (name, file) in files {
+                all_read &= file.is_ok();
+                records.extend(file.iter().flatten().cloned());
+                // An own file that went after the listing is an empty one.
+                if name == own && !matches!(&file, Err(e) if e.kind == Kind::NotFound) {
+                    held = file;
                 }
             }
-            Err(e) => {
-                all_read = false;
-                own_file = Err(e);
-            }
-        }
+            held
+        });
+        all_read &= own_file.is_ok();
         own_files.push((store.id(), own_file));
     }
 
@@ -477,10 +473,7 @@ pub fn merge_set(
     let expected = format.render(&result).and_then(|bytes| format.parse(&bytes)).ok().map(in_order);
     let compare = |file| match file {
         Err(e) => OwnFile::Broken(e),
-        Ok(held) => match expected == Some(in_order(held)) {
-            true => OwnFile::UpToDate,
-            false => OwnFile::Behind,
-        },
+        Ok(held) => if expected == Some(in_order(held)) { OwnFile::UpToDate } else { OwnFile::Behind },
     };
     let stores = own_files.into_iter().map(|(id, file)| (id, file.map(compare))).collect();
     MergedSet { members, unusable, stores }
