@@ -21,6 +21,8 @@ const APP_DATA_SCOPE: &str = "https://www.googleapis.com/auth/drive.appdata";
 /// Only the files and folders the app made.
 const APP_FILES_SCOPE: &str = "https://www.googleapis.com/auth/drive.file";
 const FOLDER_TYPE: &str = "application/vnd.google-apps.folder";
+/// The most files of one name asked for in a page.
+const NAME_PAGE: usize = 100;
 
 /// Google as an OAuth provider: one scope, with a refresh token and the
 /// consent screen that hands one out.
@@ -168,34 +170,47 @@ impl GoogleDrive {
     /// name (two devices creating it at once); every device then picks the
     /// oldest, so they all keep reading and writing the same one.
     fn find_file(&self, name: &str) -> Result<Option<DriveFile>, StoreError> {
-        Ok(self.find_files(name, 1)?.into_iter().next())
-    }
-
-    /// The files with this name, oldest first, at most `limit`.
-    fn find_files(&self, name: &str, limit: u32) -> Result<Vec<DriveFile>, StoreError> {
+        let oldest = |folders: &[String]| Ok(self.files_named(folders, name, 1)?.into_iter().next());
         let kept = self.kept();
         if kept.is_empty() {
-            return self.files_named(&self.find_folders()?, name, limit);
+            return oldest(&self.find_folders()?);
         }
-        let found = self.files_named(&kept, name, limit)?;
-        if !found.is_empty() {
-            return Ok(found);
+        if let Some(file) = oldest(&kept)? {
+            return Ok(Some(file));
         }
         // The folders found before may have changed since (one trashed,
         // another device's made), so a miss looks them up again.
         let fresh = self.find_folders()?;
         match fresh == kept {
-            true => Ok(found),
-            false => self.files_named(&fresh, name, limit),
+            true => Ok(None),
+            false => oldest(&fresh),
         }
     }
 
-    fn files_named(&self, folders: &[String], name: &str, limit: u32) -> Result<Vec<DriveFile>, StoreError> {
+    /// Every file with this name, oldest first, up to `limit`. The folders are
+    /// looked up again first: another file with the name may be in one that
+    /// appeared since.
+    fn find_every(&self, name: &str, limit: usize) -> Result<Vec<DriveFile>, StoreError> {
+        self.files_named(&self.find_folders()?, name, limit)
+    }
+
+    /// The files with this name in these folders, oldest first, up to
+    /// `limit`. Drive may fill a page only in part, or not at all, so the
+    /// pages are followed.
+    fn files_named(&self, folders: &[String], name: &str, limit: usize) -> Result<Vec<DriveFile>, StoreError> {
+        let mut found = Vec::new();
         let Some(q) = self.within(folders, &name_query(name)) else {
-            return Ok(Vec::new());
+            return Ok(found);
         };
-        let page = self.search(&q, "files(id,headRevisionId,modifiedTime)", limit, None)?;
-        Ok(page["files"].as_array().into_iter().flatten().filter_map(DriveFile::from_metadata).collect())
+        let mut page_token: Option<String> = None;
+        loop {
+            let page = self.search(&q, "nextPageToken,files(id,headRevisionId,modifiedTime)", limit.min(NAME_PAGE) as u32, page_token.as_deref())?;
+            found.extend(page["files"].as_array().into_iter().flatten().filter_map(DriveFile::from_metadata));
+            match page["nextPageToken"].as_str() {
+                Some(token) if found.len() < limit => page_token = Some(token.to_string()),
+                _ => return Ok(found),
+            }
+        }
     }
 
     /// A file's revision now, by its id; `None` when it is gone or trashed.
@@ -414,18 +429,21 @@ impl Store for GoogleDrive {
         Ok(revision)
     }
 
-    /// Two files may share a name (see `find_file`): every one goes, each
-    /// looked up once (a listing that lags must not loop). `IfMatch` checks
-    /// the oldest's revision first, as `put` does.
+    /// Several files may share a name (see `find_file`). Without a condition
+    /// every one goes, each looked up once (a listing that lags must not
+    /// loop), the youngest first: cut short, the oldest is still the file.
+    /// `IfMatch` checks the revision as `put` does, and names one version
+    /// only, so with several files it deletes none: Drive's delete is for
+    /// good, and the caller has not seen the others.
     fn delete(&self, path: &str, when: Precondition) -> Result<(), StoreError> {
-        let tag = cloud::delete_tag(&when, LABEL)?;
-        let files = self.find_files(path, 10)?;
-        if let Some(tag) = tag {
-            if !matches!(files.first(), Some(oldest) if self.at(&oldest.id, tag)?) {
-                return Err(cloud::changed(path, LABEL));
-            }
+        let Some(tag) = cloud::delete_tag(&when, LABEL)? else {
+            let files = self.find_every(path, store::MAX_LISTING)?;
+            return files.iter().rev().try_for_each(|file| self.delete_id(&file.id));
+        };
+        match self.find_every(path, 2)?.as_slice() {
+            [only] if self.at(&only.id, tag)? => self.delete_id(&only.id),
+            _ => Err(cloud::changed(path, LABEL)),
         }
-        files.iter().try_for_each(|file| self.delete_id(&file.id))
     }
 
     /// The revision the lookup by name names, without reading the file.
@@ -495,13 +513,14 @@ mod tests {
     }
 
     /// One request as the fake Drive saw it: the method, the path, the decoded
-    /// search and fields, and the body.
+    /// search, fields and page token, and the body.
     #[derive(Debug, Clone)]
     struct Seen {
         method: String,
         path: String,
         q: String,
         fields: String,
+        page: String,
         body: String,
     }
 
@@ -516,8 +535,8 @@ mod tests {
             let method = parts.next().unwrap_or_default().to_string();
             let target = url::Url::parse(&format!("http://drive{}", parts.next().unwrap_or_default())).unwrap();
             let param = |name: &str| target.query_pairs().find(|(k, _)| k == name).map(|(_, v)| v.into_owned()).unwrap_or_default();
-            let (q, fields) = (param("q"), param("fields"));
-            let seen = Seen { method, path: target.path().to_string(), q, fields, body: String::from_utf8_lossy(body).into_owned() };
+            let (q, fields, page) = (param("q"), param("fields"), param("pageToken"));
+            let seen = Seen { method, path: target.path().to_string(), q, fields, page, body: String::from_utf8_lossy(body).into_owned() };
             let (status, reply) = answer(&seen);
             kept.lock().unwrap().push(seen);
             crate::http::tests::respond(status, "", &reply)
@@ -678,6 +697,68 @@ mod tests {
         let current = Precondition::IfMatch(Revision::Strong("r-f".into()));
         assert_eq!(drive.put("db.kdbx", b"x", current).unwrap(), Revision::Strong("r9".into()));
         assert!(log.lock().unwrap().iter().any(|seen| seen.method == "PATCH" && seen.path == "/upload/drive/v3/files/f"));
+    }
+
+    /// The files deleted so far, in order.
+    fn deleted(log: &Mutex<Vec<Seen>>) -> Vec<String> {
+        let log = log.lock().unwrap();
+        log.iter().filter(|seen| seen.method == "DELETE").map(|seen| seen.path.rsplit('/').next().unwrap().to_string()).collect()
+    }
+
+    #[test]
+    fn a_delete_under_a_condition_deletes_none_of_several_files() {
+        let current = || Precondition::IfMatch(Revision::Strong("r-f".into()));
+        let (drive, log) = drive_with(vec![&["f", "younger"]], vec!["r-f"]);
+        assert_eq!(drive.delete("db.kdbx", current()).unwrap_err().kind, Kind::Changed, "the oldest is at the revision, the other is unseen");
+        assert!(deleted(&log).is_empty());
+        let (drive, log) = drive_with(vec![&["f"]], vec!["r-f"]);
+        drive.delete("db.kdbx", current()).unwrap();
+        assert_eq!(deleted(&log), ["f"]);
+        let (drive, _) = drive_with(vec![&[]], vec!["r-f"]);
+        assert_eq!(drive.delete("db.kdbx", current()).unwrap_err().kind, Kind::Changed, "gone");
+    }
+
+    #[test]
+    fn a_delete_without_a_condition_deletes_every_file_of_the_name() {
+        let page = |ids: std::ops::Range<u32>, next: Option<&str>| {
+            let files: Vec<_> = ids.map(|n| serde_json::json!({ "id": format!("f{n}") })).collect();
+            (200, serde_json::json!({ "files": files, "nextPageToken": next }).to_string())
+        };
+        let (drive, log) = fake_drive(move |seen| match (seen.method.as_str(), seen.page.as_str()) {
+            ("DELETE", _) => (204, String::new()),
+            _ if is_folder_search(seen) => files(&["n"]),
+            (_, "") => page(0..11, Some("p2")),
+            // Drive may give an empty page before the last one.
+            (_, "p2") => page(0..0, Some("p3")),
+            _ => page(11..14, None),
+        });
+        drive.delete("db.kdbx", Precondition::None).unwrap();
+        let youngest_first: Vec<String> = (0..14).rev().map(|n| format!("f{n}")).collect();
+        assert_eq!(deleted(&log), youngest_first);
+    }
+
+    #[test]
+    fn a_delete_sees_a_file_in_a_folder_that_appeared_since() {
+        for when in [Precondition::None, Precondition::IfMatch(Revision::Strong("r-f".into()))] {
+            let folders = folders_then(&["a"], &["a", "b"]);
+            let (drive, log) = fake_drive(move |seen| match seen.method.as_str() {
+                "DELETE" => (204, String::new()),
+                _ if is_folder_search(seen) => folders(),
+                _ if seen.q.contains("'b' in parents") => files(&["f", "in-b"]),
+                _ => files(&["f"]),
+            });
+            drive.list("").unwrap();
+            match when {
+                Precondition::None => {
+                    drive.delete("db.kdbx", when).unwrap();
+                    assert_eq!(deleted(&log), ["in-b", "f"]);
+                }
+                _ => {
+                    assert_eq!(drive.delete("db.kdbx", when).unwrap_err().kind, Kind::Changed);
+                    assert!(deleted(&log).is_empty());
+                }
+            }
+        }
     }
 
     #[test]

@@ -156,6 +156,11 @@ declared, and costs one metadata request:
 - **Errors:** a cloud's answers are sorted into the kinds of §4.3 (a rate limit, `5xx`, a full account) as
   WebDAV's are; the engine retries, not the client.
 - **Drive duplicates:** the oldest file with a name wins (`IfAbsent` included, above).
+  - **A delete** without a condition deletes every file of the name, however many, or the next oldest would
+    become the file; the youngest goes first, so one cut short leaves the oldest. With `IfMatch` and several
+    files it deletes none and is `Changed`: the condition names one version, the caller has not seen the
+    others, and Drive's delete does not go through the trash. It stays `Changed` until one file is left, so a
+    caller must not repeat it in a loop. Both look the app's folders up again first.
 - **A read costs a call more** on Google Drive and OneDrive: the revision after the download, as the download
   does not name it. Every read pays it, per-device files too: one kind of read is simpler than two, and the
   call is small next to the download. A file that keeps changing through three downloads is `Changed`.
