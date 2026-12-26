@@ -520,13 +520,18 @@ For membership (the files in a collection, bookmarks, tags).
   writes nothing.
   - `members` is the result, without the old removals that can be forgotten (§6.6). A present member `usable`
     refuses (one this version of the app cannot use) never displaces one it accepts; it is in `unusable`
-    instead, unless a later event in `members` beats it.
-  - `stores` says, per store, whether this device's own file there already holds `members` and `unusable`,
-    compared as the format keeps them, or why it could not be read. One store that cannot be read does not
-    stop the others. A broken own file is `Data` for its store; the other files there still merge.
+    instead, unless a later event in `members` beats it. A key can be in both.
+  - `stores` says, per store, why it could not be read, or how this device's own file there compares with
+    `members` and `unusable`, as the format keeps them: `UpToDate`, `Behind` or `Broken`. One store that
+    cannot be read does not stop the others, and the other files beside a broken own file still merge. Only
+    `Broken` lets the app start its own file over; a store's error says nothing about that file.
   - The app's state may change while the stores are read, so the app takes a member only where its own record
-    is not newer. Then it writes its own file from the state after that, together with `unusable` (an element
-    only the own file holds would be lost otherwise), to each store that was read and is behind.
+    is not newer, and drops a removal it gave that is not in `members` only if it has not changed since (left
+    in the state, it would go back into the file). A present record of its own that is not in `members` stays:
+    it is newer, or in `unusable`.
+  - Then the app writes its own file from the state after that, followed by `unusable` (an element only the
+    own file holds would be lost otherwise), to each store where it is `Behind`. The format has to hold two
+    records of one key.
 
 ### 6.4 Class D — blobs addressed by content
 

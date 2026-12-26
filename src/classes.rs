@@ -123,7 +123,12 @@ impl Member {
     /// its last removal; then the greater device id, so any order of the
     /// same records merges alike.
     pub fn beats(&self, other: &Member) -> bool {
-        (self.event_time(), !self.present(), &self.device) > (other.event_time(), !other.present(), &other.device)
+        self.rank() > other.rank()
+    }
+
+    /// What `beats` compares.
+    fn rank(&self) -> (u64, bool, &str) {
+        (self.event_time(), !self.present(), &self.device)
     }
 }
 
@@ -381,6 +386,18 @@ pub fn tidy_removals(store: &dyn Store, layout: &Layout, device: &str, format: &
     })
 }
 
+/// This device's own file in a store, against what `merge_set` found.
+#[derive(Debug, Clone, PartialEq)]
+pub enum OwnFile {
+    /// It holds the result: nothing to write.
+    UpToDate,
+    /// It is missing, or holds something else.
+    Behind,
+    /// It is there but is not the dataset's (broken or too big). The app
+    /// decides whether to start it over: what only it held is lost then.
+    Broken(StoreError),
+}
+
 /// What `merge_set` found.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MergedSet {
@@ -388,20 +405,22 @@ pub struct MergedSet {
     /// the old removals that can be forgotten.
     pub members: HashMap<String, Member>,
     /// The present members `usable` refused that no later event in `members`
-    /// beats. The app does not use them, but writes them to its own file with
-    /// `members`, or an element only that file holds would be lost.
+    /// beats, so a key can be in both. The app does not use them, but writes
+    /// them to its own file after its members, or an element only that file
+    /// holds would be lost.
     pub unusable: HashMap<String, Member>,
     /// Per store, by id and in the order given: whether this device's own file
-    /// there already holds `members` and `unusable`, or why the store, or the
-    /// own file in it (`Data`), could not be read.
-    pub stores: Vec<(&'static str, Result<bool, StoreError>)>,
+    /// there already holds `members` and `unusable`, or why the store could
+    /// not be read.
+    pub stores: Vec<(&'static str, Result<OwnFile, StoreError>)>,
 }
 
 /// Merges a set the app keeps itself (`mine`, removals included) with every
-/// device's file in several stores (spec §6.3). It only reads: the app takes
+/// device's file in several stores (spec §6.3). It only reads. The app takes
 /// `members` into its state where its own record is not newer by then, and
-/// writes its own file (`write_own`), from the state after that and
-/// `unusable`, to each store whose answer is `Ok(false)`.
+/// drops from it each removal it gave in `mine` that is not in `members` and
+/// has not changed since. Then it writes its own file (`write_own`), from the
+/// state after that and `unusable`, to each store where it is `Behind`.
 ///
 /// `usable` says whether this version of the app can use a present member; one
 /// it cannot never displaces one it can. A removal older than `KEEP_MS` is left
@@ -422,7 +441,8 @@ pub fn merge_set(
     let mut all_read = !stores.is_empty();
     let mut own_files = Vec::new();
     for store in stores {
-        let mut own_file = Ok(Vec::new());
+        // The records in the own file, or why it is broken.
+        let mut own_file = Ok(Ok(Vec::new()));
         match every_file(*store, layout, format) {
             Ok(files) => {
                 for (name, file) in files {
@@ -430,7 +450,7 @@ pub fn merge_set(
                     records.extend(file.iter().flatten().cloned());
                     // An own file that went after the listing is an empty one.
                     if name == own && !matches!(&file, Err(e) if e.kind == Kind::NotFound) {
-                        own_file = file;
+                        own_file = Ok(file);
                     }
                 }
             }
@@ -455,13 +475,20 @@ pub fn merge_set(
     // Records it cannot write are in no file; `write_own` says why.
     let result: Vec<Member> = members.values().chain(unusable.values()).cloned().collect();
     let expected = format.render(&result).and_then(|bytes| format.parse(&bytes)).ok().map(in_order);
-    let stores = own_files.into_iter().map(|(id, file)| (id, file.map(|held| expected.as_ref() == Some(&in_order(held))))).collect();
+    let compare = |file| match file {
+        Err(e) => OwnFile::Broken(e),
+        Ok(held) => match expected == Some(in_order(held)) {
+            true => OwnFile::UpToDate,
+            false => OwnFile::Behind,
+        },
+    };
+    let stores = own_files.into_iter().map(|(id, file)| (id, file.map(compare))).collect();
     MergedSet { members, unusable, stores }
 }
 
 /// Members by key, then by which wins, to compare files whatever their order.
 fn in_order(mut members: Vec<Member>) -> Vec<Member> {
-    members.sort_by(|a, b| (&a.key, a.event_time(), !a.present(), &a.device).cmp(&(&b.key, b.event_time(), !b.present(), &b.device)));
+    members.sort_by(|a, b| (&a.key, a.rank()).cmp(&(&b.key, b.rank())));
     members
 }
 
@@ -797,13 +824,13 @@ mod matrix {
         assert_eq!((nas.writes(), cloud.writes()), writes, "it only reads");
         assert_eq!(merged.members.len(), 4);
         assert!(!merged.members["mine"].present(), "removed on the tablet since");
-        assert_eq!(merged.stores, [("fake", Ok(false)), ("fake", Ok(false))]);
+        assert_eq!(merged.stores, [("fake", Ok(OwnFile::Behind)), ("fake", Ok(OwnFile::Behind))]);
         write_merged(&nas, &merged);
         let mine: Vec<Member> = merged.members.values().cloned().collect();
         let again = merge_on_pc(&[&nas, &cloud], &mine);
         assert_eq!(again.members, merged.members);
-        assert_eq!(again.stores, [("fake", Ok(true)), ("fake", Ok(false))]);
-        assert_eq!(merge_on_pc(&[&FakeStore::new()], &[]).stores, [("fake", Ok(true))], "nothing to write");
+        assert_eq!(again.stores, [("fake", Ok(OwnFile::UpToDate)), ("fake", Ok(OwnFile::Behind))]);
+        assert_eq!(merge_on_pc(&[&FakeStore::new()], &[]).stores, [("fake", Ok(OwnFile::UpToDate))], "nothing to write");
     }
 
     #[test]
@@ -816,7 +843,7 @@ mod matrix {
         assert!(merged.members["a"].present());
         assert!(merged.members.contains_key("x"));
         assert_eq!(merged.stores[0].1.as_ref().unwrap_err().kind, Kind::Offline);
-        assert_eq!(merged.stores[1].1, Ok(false));
+        assert_eq!(merged.stores[1].1, Ok(OwnFile::Behind));
         assert!(!merge_on_pc(&[&nas, &cloud], &mine).members.contains_key("x"), "every store was read");
         assert!(merge_on_pc(&[], &mine).members.contains_key("x"), "no store was");
     }
@@ -850,7 +877,7 @@ mod matrix {
         let mine = [member("x", 1, Some(2), "pc")];
         let merged = merge_on_pc(&[&store], &mine);
         assert!(merged.members["a"].present() && merged.members.contains_key("x"));
-        assert_eq!(merged.stores, [("fake", Ok(false))], "another device's broken file is no failure");
+        assert_eq!(merged.stores, [("fake", Ok(OwnFile::Behind))], "another device's broken file is no failure");
         store.vanish_after_listing("books-tablet.json");
         store.plant("books-tablet.json", b"");
         assert!(merge_on_pc(&[&store], &mine).members.contains_key("x"), "gone after the listing");
@@ -863,8 +890,11 @@ mod matrix {
         write_own(&store, &books(), "phone", &Json, &[member("a", NOW, None, "phone")]).unwrap();
         store.plant("books-pc.json", b"half a fi");
         let merged = merge_on_pc(&[&store], &[member("x", 1, Some(2), "pc")]);
-        assert_eq!(merged.stores[0].1.as_ref().unwrap_err().kind, Kind::Data);
+        assert!(matches!(&merged.stores[0].1, Ok(OwnFile::Broken(e)) if e.kind == Kind::Data));
         assert!(merged.members["a"].present() && merged.members.contains_key("x"));
+        // A listing that makes no sense says nothing about the own file.
+        store.fail(Op::List, Kind::Data);
+        assert_eq!(merge_on_pc(&[&store], &[]).stores[0].1.as_ref().unwrap_err().kind, Kind::Data);
     }
 
     #[test]
@@ -877,11 +907,11 @@ mod matrix {
         assert_eq!(merged.members["x"], member("x", 5, None, "phone"));
         assert!(!merged.members.contains_key("only"));
         assert_eq!(merged.unusable, HashMap::from([("only".into(), unusable("only", 5, "pc")), ("x".into(), unusable("x", 9, "pc"))]), "a removal beats \"gone\"");
-        assert_eq!(merged.stores, [("fake", Ok(false))]);
+        assert_eq!(merged.stores, [("fake", Ok(OwnFile::Behind))]);
         write_merged(&store, &merged);
         let again = merge_on_pc(&[&store], &[]);
         assert_eq!((&again.members, &again.unusable), (&merged.members, &merged.unusable));
-        assert_eq!(again.stores, [("fake", Ok(true))]);
+        assert_eq!(again.stores, [("fake", Ok(OwnFile::UpToDate))]);
         assert_eq!(members(&store, &books(), &Json).unwrap().unwrap()["x"].added, 9, "a version that can use it still sees it");
     }
 
@@ -903,7 +933,7 @@ mod matrix {
         write_own(&store, &books(), "pc", &NoData, &mine).unwrap();
         let merged = merge_set(&[&store], &books(), "pc", &NoData, &mine, &|_| true, NOW);
         assert_eq!(merged.members["a"], mine[0], "the app's own record is kept whole");
-        assert_eq!(merged.stores, [("fake", Ok(true))]);
+        assert_eq!(merged.stores, [("fake", Ok(OwnFile::UpToDate))]);
     }
 
     /// A store holding `records` spread at random over the devices' files

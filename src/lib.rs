@@ -41,7 +41,7 @@ mod webdav;
 
 pub use classes::{
     download_blob, forget_members, forget_registers, last_written, members, merge_set, own_members, record_member, registers, tidy_removals, write_own, Format, Json, Layout,
-    Member, MergedSet, Register, Timed, KEEP_MS, MAX_RECORDS_BYTES,
+    Member, MergedSet, OwnFile, Register, Timed, KEEP_MS, MAX_RECORDS_BYTES,
 };
 pub use engine::{now_ms, Action, Dataset, Engine, Event, Handler, Job, Pending, StoreState, MAX_ATTEMPTS, STATE_FILE};
 pub use error::{Kind, StoreError};
