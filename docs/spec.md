@@ -577,14 +577,15 @@ new id, and its files are read on every merge from then on.
   them in its own state too, or its next write would drop them. A forgotten device that comes back
   writes its files again; what it held meanwhile lives on in this device's file.
 - **Old removals go silently.** `tidy_removals` forgets, in this device's own file, an element whose latest
-  event is a removal older than `KEEP_MS`: its addings at once, the removal once no other device's file
-  still adds the element (or it would come back). Every device does it, so the element leaves every file.
+  event is a removal older than `KEEP_MS`: its addings at once, the removal once every other device's file
+  was read and none still adds the element (or it would come back). Every device does it, so the element
+  leaves every file. A broken file of another device is passed over, but then no removal is forgotten: it may
+  still add the element.
   A device away longer than `KEEP_MS` that still holds an adding brings the element back; that is accepted.
   An app that writes its own file whole from its state uses `merge_set` (§6.3) instead, or its next write
   puts the removal back. `merge_set` leaves an old removal out of its result only when at least one store was
   given, every file of the dataset in every store given was read, and nothing still adds the element: no
-  file, this device's own included, not the app's state, and no member the app cannot use. A broken file of
-  another device is passed over in the merge, but then no removal is forgotten: it may still add the element.
+  file, this device's own included, not the app's state, and no member the app cannot use.
 - The legacy file (§6.5) is never deleted: no device writes it.
 
 ## 7. App integration
