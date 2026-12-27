@@ -3,8 +3,9 @@
 ## Claude Code
 
 - Talk to the maintainer in Ukrainian; everything written into the repository stays in English.
-- Step 4 of the workflow is `/code-review` against `main` (Standards and Spec, with the spec in
-  `docs/spec.md`), and step 5 is `/simplify`. Tell their sub-agents that the project uses no formatters.
+- Step 4 of the workflow is two reviews against `main`: `/code-review` for bugs, and `/spec-review` for
+  the repository's rules and the spec (`docs/spec.md`). Step 5 is `/simplify`. Tell their sub-agents that
+  the project uses no formatters.
 - Sub-agents and parallel sessions never switch branches in a shared checkout; work that needs its own
   branch gets its own worktree.
 - Installing tools or packages needs the maintainer's approval (crates through Cargo for the code under
