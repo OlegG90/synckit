@@ -196,14 +196,14 @@ struct EveryFile<R> {
     /// file went after the listing, `Data` when it is not the dataset's.
     files: Vec<FileRead<R>>,
     /// The names the store holds several files under (Google Drive): only the
-    /// one `get` reads is in `files`, and `Data` says so of the others.
-    unread: Vec<(String, StoreError)>,
+    /// one `get` reads is in `files`, the others were not read.
+    several: Vec<String>,
 }
 
 impl<R> EveryFile<R> {
     /// Whether every file was read, so none can hold a record not seen.
     fn all_read(&self) -> bool {
-        self.unread.is_empty() && self.files.iter().all(|(_, records)| records.is_ok())
+        self.several.is_empty() && self.files.iter().all(|(_, records)| records.is_ok())
     }
 }
 
@@ -212,10 +212,10 @@ fn every_file<R>(store: &dyn Store, layout: &Layout, format: &dyn Format<R>) -> 
     let listing = store.list("")?;
     let listed: Vec<String> = listing.iter().map(|e| e.name.clone()).collect();
     let mut files = Vec::new();
-    let mut unread = Vec::new();
+    let mut several = Vec::new();
     for name in layout.files(&listed) {
         if listed.iter().filter(|n| **n == name).count() > 1 {
-            unread.push((name.clone(), StoreError::data(format!("{} holds several files named {name}, and only one is read", store.label()))));
+            several.push(name.clone());
         }
         let size = listing.iter().find(|e| e.name == name).map_or(0, |e| e.size);
         match parse_records(store, &name, size, format) {
@@ -223,7 +223,7 @@ fn every_file<R>(store: &dyn Store, layout: &Layout, format: &dyn Format<R>) -> 
             records => files.push((name, records)),
         }
     }
-    Ok(EveryFile { files, unread })
+    Ok(EveryFile { files, several })
 }
 
 /// Each device's records of a dataset, by file name. A file that is not the
@@ -249,15 +249,21 @@ pub struct DatasetRead<R> {
     /// broken or oversized one, `NotFound` for one that went after the
     /// listing. While there are any, a key missing from `records` may still be
     /// in one of them. Where a store holds several files with one name, only
-    /// the one `Store::get` reads is read, and the name is here, as `Data`,
-    /// for the others (`Store::several` tells these apart from a broken file).
+    /// the one `Store::get` reads is read, and the name is here once, as
+    /// `Data`, for all the others: also when that one gave records, and a
+    /// second time when it did not. `Store::several` says there are others.
     pub passed_over: Vec<(String, StoreError)>,
 }
 
 /// Every device's records of a dataset, merged, and the files passed over.
 fn read_dataset<R>(store: &dyn Store, layout: &Layout, format: &dyn Format<R>, merge: fn(Vec<R>) -> HashMap<String, R>) -> Result<DatasetRead<R>, StoreError> {
     let mut records: Option<Vec<R>> = None;
-    let EveryFile { files, unread: mut passed_over } = every_file(store, layout, format)?;
+    let EveryFile { files, several } = every_file(store, layout, format)?;
+    let not_read = |name: String| {
+        let why = StoreError::data(format!("{} holds several files named {name}, and only one is read", store.label()));
+        (name, why)
+    };
+    let mut passed_over: Vec<_> = several.into_iter().map(not_read).collect();
     for (name, file) in files {
         match file {
             Ok(held) => records.get_or_insert_default().extend(held),
@@ -365,9 +371,9 @@ fn split_gone<'a, R>(files: &'a [(String, Vec<R>)], layout: &Layout, gone: &[Str
 }
 
 /// Deletes the files of forgotten devices; one already gone is fine. A name in
-/// `unread` stays: a delete takes every file of the name, the unread ones too.
-fn drop_files<R>(store: &dyn Store, files: &[&(String, Vec<R>)], unread: &[(String, StoreError)]) -> Result<(), StoreError> {
-    for (name, _) in files.iter().filter(|(name, _)| !unread.iter().any(|(n, _)| n == name)) {
+/// `several` stays: a delete takes every file of the name, also those not read.
+fn drop_files<R>(store: &dyn Store, files: &[&(String, Vec<R>)], several: &[String]) -> Result<(), StoreError> {
+    for (name, _) in files.iter().filter(|(name, _)| !several.contains(name)) {
         match store.delete(name, Precondition::None) {
             Err(e) if e.kind != Kind::NotFound => return Err(e),
             _ => {}
@@ -383,7 +389,7 @@ fn drop_files<R>(store: &dyn Store, files: &[&(String, Vec<R>)], unread: &[(Stri
 /// moved: the app writes its own file whole, so it keeps them too.
 pub fn forget_registers(store: &dyn Store, layout: &Layout, device: &str, format: &dyn Format<Register>, gone: &[String]) -> Result<Vec<Register>, StoreError> {
     changing_own(store, layout, device, || {
-        let EveryFile { files, unread } = every_file(store, layout, format)?;
+        let EveryFile { files, several } = every_file(store, layout, format)?;
         let files = records_by_file(files);
         let (forgotten, kept) = split_gone(&files, layout, gone);
         let rest = merge_registers(kept.into_iter().cloned());
@@ -395,7 +401,7 @@ pub fn forget_registers(store: &dyn Store, layout: &Layout, device: &str, format
             mine.extend(moving.iter().cloned());
             write_own(store, layout, device, format, &mine)?;
         }
-        drop_files(store, &forgotten, &unread)?;
+        drop_files(store, &forgotten, &several)?;
         Ok(moving)
     })
 }
@@ -406,7 +412,7 @@ pub fn forget_registers(store: &dyn Store, layout: &Layout, device: &str, format
 /// under stays, as only one of them was read.
 pub fn forget_members(store: &dyn Store, layout: &Layout, device: &str, format: &dyn Format<Member>, gone: &[String]) -> Result<(), StoreError> {
     changing_own(store, layout, device, || {
-        let EveryFile { files, unread } = every_file(store, layout, format)?;
+        let EveryFile { files, several } = every_file(store, layout, format)?;
         let files = records_by_file(files);
         let (forgotten, kept) = split_gone(&files, layout, gone);
         let rest = merge_members(kept.into_iter().cloned());
@@ -418,7 +424,7 @@ pub fn forget_members(store: &dyn Store, layout: &Layout, device: &str, format: 
             mine.extend(moving);
             write_own(store, layout, device, format, &mine)?;
         }
-        drop_files(store, &forgotten, &unread)
+        drop_files(store, &forgotten, &several)
     })
 }
 

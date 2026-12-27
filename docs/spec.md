@@ -186,6 +186,11 @@ declared, and costs one metadata request:
        meantime (`KeepLocal` would write over it).
 
     SyncKit never merges or deletes the copies by itself.
+
+    For a per-device file of class B or C the app parses each of `copies` with the dataset's format and merges
+    the records, as they are, with this device's own. Another device's name: it writes its own file, then
+    `delete(path, None)`; that device writes its file again when it has something to say. Its own name: it
+    keeps the merged records, deletes, then writes its own file.
 - **A read costs a call more** on Google Drive and OneDrive: the revision after the download, as the download
   does not name it. Every read pays it, per-device files too: one kind of read is simpler than two, and the
   call is small next to the download. A file that keeps changing through three downloads is `Changed`.
@@ -494,8 +499,8 @@ For values by key where the newest is right (per-key settings, the last place in
   (offer it to the person, or apply it silently).
 - **Whether the read is complete:** `registers` gives `None` both when no file of the dataset is listed and
   when none could be read. `read_registers`, over the same single listing, gives a `DatasetRead`: `records`,
-  what `registers` gives, and `passed_over`, the listed files that gave no records, with why (`Data`: broken
-  or too big; `NotFound`: gone after the listing).
+  what `registers` gives, and `passed_over`, the listed files that gave no records, with why (`Data`: broken,
+  too big, or not read as another file has its name; `NotFound`: gone after the listing).
   - No `records`, nothing passed over: the listing showed no file, and the app may start the dataset here.
   - No `records`, files passed over: files were listed, so the store is not taken for empty. `write_own` reads
     nothing first, and an app that started over could write over its own broken file. A `NotFound` is settled
@@ -505,8 +510,8 @@ For values by key where the newest is right (per-key settings, the last place in
 
   It speaks for one listing: one that lags may leave a new file out, and a WebDAV folder that does not exist
   lists nothing, so no file listed does not prove that no device ever wrote one. Of several files with one
-  name (Google Drive, §4.1) only the one `get` reads is read; the name is in `passed_over` for the others, as
-  `Data`, also when that one gave records. `several` tells this from a broken file.
+  name (Google Drive, §4.2) only the one `get` reads is read. The name is in `passed_over` once for all the
+  others, also when that one gave records, and a second time when it did not; `several` says there are others.
 - **Clock:** the device's own clock. A device far off can misorder records; that is accepted for one person
   (§10).
 
@@ -594,8 +599,8 @@ new id, and its files are read on every merge from then on.
   and that win, into this device's own file, then deletes their files. `forget_registers` does the same and
   returns the records it moved: an app that writes its own registers file whole keeps
   them in its own state too, or its next write would drop them. Where the store holds several files with a
-  forgotten device's name (Google Drive), they stay, as a delete takes them all and only one was read; so the
-  device still shows until the app has brought them together (§4.2). A forgotten device that comes back
+  forgotten device's name (Google Drive), they stay, as a delete takes them all and only one was read, until the
+  app has brought them together (§4.2); one the listing did not show yet goes unseen. A forgotten device that comes back
   writes its files again; what it held meanwhile lives on in this device's file.
 - **Old removals go silently.** `tidy_removals` forgets, in this device's own file, an element whose latest
   event is a removal older than `KEEP_MS`: its addings at once, the removal once every other file of
