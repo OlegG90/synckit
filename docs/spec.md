@@ -491,6 +491,20 @@ For values by key where the newest is right (per-key settings, the last place in
 - **Functions:** `registers(store, layout, format)` merges every device's file; `write_own(store, layout,
   device, format, records)` writes this device's. The app decides what a newer remote value does
   (offer it to the person, or apply it silently).
+- **Whether the read is complete:** `registers` gives `None` both when no file of the dataset is listed and
+  when none could be read. `read_registers`, over the same single listing, gives a `DatasetRead`: `records`,
+  what `registers` gives, and `passed_over`, the listed files that gave no records, with why (`Data`: broken
+  or too big; `NotFound`: gone after the listing).
+  - No `records`, nothing passed over: the listing showed no file, and the app may start the dataset here.
+  - No `records`, files passed over: files were listed, so the store is not taken for empty. `write_own` reads
+    nothing first, and an app that started over could write over its own broken file. A `NotFound` is settled
+    by the next read.
+  - `records` and files passed over: the merge can be used, but a key missing from it may be in one of those
+    files.
+
+  It speaks for one listing: one that lags may leave a new file out, and a WebDAV folder that does not exist
+  lists nothing, so no file listed does not prove that no device ever wrote one. Of several files with one
+  name (Google Drive, §4.1) only the one `get` reads counts, and the others are not named: `several` tells.
 - **Clock:** the device's own clock. A device far off can misorder records; that is accepted for one person
   (§10).
 
@@ -509,7 +523,8 @@ For membership (the files in a collection, bookmarks, tags).
 - **Safety:** a local scan that finds nothing (an unreachable folder looks the same) adds no removals; the
   app passes `scan_empty_is_suspicious` (true by default).
 - **Functions:** `members(store, layout, format)` merges every device's file (removed elements stay in the
-  map, `present()` false); `own_members` reads this device's back; `record_member` replaces one element in
+  map, `present()` false); `read_members` also says which files were passed over, as `read_registers` does
+  (§6.2); `own_members` reads this device's back; `record_member` replaces one element in
   it. `record_member`, `tidy_removals` and `forget_*` read the own file, change it and write it whole, so
   in one process they run one at a time per store and own file: none of them writes over an element another
   of them just added. `write_own` reads nothing and takes no turn, so an app that also writes the same own
