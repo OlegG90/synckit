@@ -225,7 +225,9 @@ pub struct DatasetRead<R> {
     /// The listed files that gave no records, by name, and why: `Data` for a
     /// broken or oversized one, `NotFound` for one that went after the
     /// listing. While there are any, a key missing from `records` may still be
-    /// in one of them.
+    /// in one of them. Where a store holds several files with one name, only
+    /// the one `Store::get` reads counts, and the others are not named here;
+    /// `Store::several` tells.
     pub passed_over: Vec<(String, StoreError)>,
 }
 

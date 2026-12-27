@@ -496,13 +496,15 @@ For values by key where the newest is right (per-key settings, the last place in
   what `registers` gives, and `passed_over`, the listed files that gave no records, with why (`Data`: broken
   or too big; `NotFound`: gone after the listing).
   - No `records`, nothing passed over: the listing showed no file, and the app may start the dataset here.
-  - No `records`, files passed over: the store is not empty. `write_own` reads nothing first, so an app that
-    took it for empty could write over its own broken file.
+  - No `records`, files passed over: files were listed, so the store is not taken for empty. `write_own` reads
+    nothing first, and an app that started over could write over its own broken file. A `NotFound` is settled
+    by the next read.
   - `records` and files passed over: the merge can be used, but a key missing from it may be in one of those
     files.
 
   It speaks for one listing: one that lags may leave a new file out, and a WebDAV folder that does not exist
-  lists nothing (§4), so no file listed does not prove that no device ever wrote one.
+  lists nothing, so no file listed does not prove that no device ever wrote one. Of several files with one
+  name (Google Drive, §4.1) only the one `get` reads counts, and the others are not named: `several` tells.
 - **Clock:** the device's own clock. A device far off can misorder records; that is accepted for one person
   (§10).
 
