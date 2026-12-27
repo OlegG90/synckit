@@ -215,11 +215,31 @@ fn per_file<R>(store: &dyn Store, layout: &Layout, format: &dyn Format<R>) -> Re
     Ok(files.into_iter().filter_map(|(name, records)| Some((name, records.ok()?))).collect())
 }
 
-/// Every device's records of a dataset, or `None` when no device ever wrote
-/// one (see `per_file`).
-fn all<R>(store: &dyn Store, layout: &Layout, format: &dyn Format<R>) -> Result<Option<Vec<R>>, StoreError> {
-    let files = per_file(store, layout, format)?;
-    Ok((!files.is_empty()).then(|| files.into_iter().flat_map(|(_, records)| records).collect()))
+/// What a read of a dataset found (`read_registers`, `read_members`). With no
+/// `records` and nothing in `passed_over`, the listing showed no file of the
+/// dataset.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DatasetRead<R> {
+    /// The merged records by key; `None` when no file was read.
+    pub records: Option<HashMap<String, R>>,
+    /// The listed files that gave no records, by name, and why: `Data` for a
+    /// broken or oversized one, `NotFound` for one that went after the
+    /// listing. While there are any, a key missing from `records` may still be
+    /// in one of them.
+    pub passed_over: Vec<(String, StoreError)>,
+}
+
+/// Every device's records of a dataset, merged, and the files passed over.
+fn read_dataset<R>(store: &dyn Store, layout: &Layout, format: &dyn Format<R>, merge: fn(Vec<R>) -> HashMap<String, R>) -> Result<DatasetRead<R>, StoreError> {
+    let mut records: Option<Vec<R>> = None;
+    let mut passed_over = Vec::new();
+    for (name, file) in every_file(store, layout, format)? {
+        match file {
+            Ok(held) => records.get_or_insert_default().extend(held),
+            Err(e) => passed_over.push((name, e)),
+        }
+    }
+    Ok(DatasetRead { records: records.map(merge), passed_over })
 }
 
 /// Registers merged: per key, the newest record.
@@ -244,17 +264,33 @@ fn newest<R>(records: impl IntoIterator<Item = R>, key: fn(&R) -> &String, beats
 }
 
 /// Every device's registers merged: per key, the newest record (spec §6.2).
-/// `None` when no device ever wrote one.
+/// `None` when no file was read: none is listed, or every one was passed over
+/// (broken, too big, or gone after the listing). `read_registers` tells these
+/// apart.
 pub fn registers(store: &dyn Store, layout: &Layout, format: &dyn Format<Register>) -> Result<Option<HashMap<String, Register>>, StoreError> {
-    Ok(all(store, layout, format)?.map(merge_registers))
+    Ok(read_registers(store, layout, format)?.records)
+}
+
+/// Every device's registers merged, as `registers` does, with the files that
+/// were passed over (spec §6.2). A store that can't be read fails.
+pub fn read_registers(store: &dyn Store, layout: &Layout, format: &dyn Format<Register>) -> Result<DatasetRead<Register>, StoreError> {
+    read_dataset(store, layout, format, merge_registers)
 }
 
 /// Every device's members merged: per key, the record of the latest event, so
 /// an element is in the set when its newest adding is later than its newest
 /// removal (spec §6.3). Removed elements stay in the map, `present()` false.
-/// `None` when no device ever wrote one.
+/// `None` when no file was read: none is listed, or every one was passed over
+/// (broken, too big, or gone after the listing). `read_members` tells these
+/// apart.
 pub fn members(store: &dyn Store, layout: &Layout, format: &dyn Format<Member>) -> Result<Option<HashMap<String, Member>>, StoreError> {
-    Ok(all(store, layout, format)?.map(merge_members))
+    Ok(read_members(store, layout, format)?.records)
+}
+
+/// Every device's members merged, as `members` does, with the files that were
+/// passed over (spec §6.3). A store that can't be read fails.
+pub fn read_members(store: &dyn Store, layout: &Layout, format: &dyn Format<Member>) -> Result<DatasetRead<Member>, StoreError> {
+    read_dataset(store, layout, format, merge_members)
 }
 
 /// Writes this device's own file. Only this device writes it, so nothing
@@ -707,6 +743,8 @@ mod matrix {
         for (op, kind) in [(Op::List, Kind::Offline), (Op::Get, Kind::Offline), (Op::Get, Kind::SignIn), (Op::List, Kind::RateLimited { after: None })] {
             store.fail(op, kind);
             assert_eq!(registers(&store, &layout, &Json).unwrap_err().kind, kind, "{op:?}");
+            store.fail(op, kind);
+            assert_eq!(read_registers(&store, &layout, &Json).unwrap_err().kind, kind, "{op:?}");
         }
         assert_eq!(registers(&store, &layout, &Json).unwrap().unwrap().len(), 2, "back once the store answers");
     }
@@ -717,6 +755,56 @@ mod matrix {
         store.vanish_after_listing("positions-phone.json");
         let merged = registers(&store, &layout, &Json).unwrap().unwrap();
         assert_eq!((merged.len(), merged["a"].device.as_str()), (1, "pc"));
+    }
+
+    /// The files a read passed over, by name, with the kind of the reason.
+    fn passed_over<R>(read: &DatasetRead<R>) -> Vec<(&str, Kind)> {
+        read.passed_over.iter().map(|(name, e)| (name.as_str(), e.kind)).collect()
+    }
+
+    #[test]
+    fn a_read_tells_no_file_from_files_that_could_not_be_read() {
+        let store = FakeStore::new();
+        let layout = Layout { legacy: Some("sync-state.json".into()), ..Layout::of("positions") };
+        store.plant("books-pc.json", b"another dataset's");
+        let read = read_registers(&store, &layout, &Json).unwrap();
+        assert_eq!(read, DatasetRead { records: None, passed_over: Vec::new() }, "no file of the dataset");
+
+        store.plant("positions-pc.json", b"half a fi");
+        store.plant("sync-state.json", b"not json");
+        let read = read_registers(&store, &layout, &Json).unwrap();
+        assert_eq!(read.records, None);
+        assert_eq!(passed_over(&read), [("positions-pc.json", Kind::Data), ("sync-state.json", Kind::Data)]);
+        assert_eq!(registers(&store, &layout, &Json).unwrap(), None);
+    }
+
+    #[test]
+    fn an_oversized_file_alone_is_not_an_empty_dataset() {
+        let store = FakeStore::new();
+        store.plant("books-pc.json", &vec![b' '; MAX_RECORDS_BYTES as usize + 1]);
+        let read = read_members(&store, &books(), &Json).unwrap();
+        assert_eq!(read.records, None);
+        assert_eq!(passed_over(&read), [("books-pc.json", Kind::Data)]);
+        assert_eq!(store.reads(), 0, "not read");
+    }
+
+    #[test]
+    fn a_read_says_which_files_the_merge_is_without() {
+        let (store, layout) = two_devices();
+        store.plant("positions-tablet.json", b"half a fi");
+        store.vanish_after_listing("positions-phone.json");
+        let read = read_registers(&store, &layout, &Json).unwrap();
+        assert_eq!(read.records.as_ref().unwrap()["a"].device, "pc");
+        assert_eq!(passed_over(&read), [("positions-phone.json", Kind::NotFound), ("positions-tablet.json", Kind::Data)]);
+        assert_eq!(registers(&store, &layout, &Json).unwrap(), read.records);
+    }
+
+    #[test]
+    fn a_file_with_no_records_is_read_all_the_same() {
+        let store = FakeStore::new();
+        write_own::<Member>(&store, &books(), "pc", &Json, &[]).unwrap();
+        let read = read_members(&store, &books(), &Json).unwrap();
+        assert_eq!(read, DatasetRead { records: Some(HashMap::new()), passed_over: Vec::new() });
     }
 
     #[test]
