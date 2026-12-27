@@ -187,10 +187,12 @@ impl Store for FakeStore {
         let entries = state
             .files
             .iter()
-            .filter(|(path, _)| !unlisted.contains(path))
-            .filter_map(|(path, (bytes, revision))| {
+            .map(|(path, (bytes, revision))| (path, bytes, Some(tag(*revision))))
+            .chain(state.younger.iter().flat_map(|(path, files)| files.iter().map(move |bytes| (path, bytes, None))))
+            .filter(|(path, ..)| !unlisted.contains(path))
+            .filter_map(|(path, bytes, revision)| {
                 let name = path.strip_prefix(&prefix)?;
-                (!name.contains('/')).then(|| Entry { name: name.to_string(), revision: Some(tag(*revision)), size: bytes.len() as u64 })
+                (!name.contains('/')).then(|| Entry { name: name.to_string(), revision, size: bytes.len() as u64 })
             })
             .collect();
         for path in std::mem::take(&mut state.vanish) {
