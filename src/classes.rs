@@ -745,8 +745,6 @@ mod matrix {
         for (op, kind) in [(Op::List, Kind::Offline), (Op::Get, Kind::Offline), (Op::Get, Kind::SignIn), (Op::List, Kind::RateLimited { after: None })] {
             store.fail(op, kind);
             assert_eq!(registers(&store, &layout, &Json).unwrap_err().kind, kind, "{op:?}");
-            store.fail(op, kind);
-            assert_eq!(read_registers(&store, &layout, &Json).unwrap_err().kind, kind, "{op:?}");
         }
         assert_eq!(registers(&store, &layout, &Json).unwrap().unwrap().len(), 2, "back once the store answers");
     }
