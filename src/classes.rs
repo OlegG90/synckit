@@ -187,55 +187,38 @@ fn parse_records<R>(store: &dyn Store, name: &str, listed_size: u64, format: &dy
     format.parse(&bytes).map_err(|e| StoreError::data(format!("{name} in {} is broken: {e}", store.label())))
 }
 
-/// A file's name, and its records or why it has none.
-type FileRead<R> = (String, Result<Vec<R>, StoreError>);
-
-/// What the listed files of a dataset gave.
+/// What the listed files of a dataset gave, in name order.
 struct EveryFile<R> {
-    /// Every name with its records or why it has none: `NotFound` when the
-    /// file went after the listing, `Data` when it is not the dataset's.
-    files: Vec<FileRead<R>>,
-    /// The names the store holds several files under (Google Drive): only the
-    /// one `get` reads is in `files`, the others were not read.
-    several: Vec<String>,
+    /// The files that were read, by name, with their records.
+    read: Vec<(String, Vec<R>)>,
+    /// The names of the files that were not, and why: `NotFound` when one went
+    /// after the listing, `Data` when it is not the dataset's (broken or too
+    /// big). Where the store holds several files with one name (Google Drive),
+    /// only the one `get` reads is read: the name is here for the others, as
+    /// `Data`, before any reason of that one's own.
+    passed_over: Vec<(String, StoreError)>,
 }
 
-impl<R> EveryFile<R> {
-    /// Whether every file was read, so none can hold a record not seen.
-    fn all_read(&self) -> bool {
-        self.several.is_empty() && self.files.iter().all(|(_, records)| records.is_ok())
-    }
-}
-
-/// Reads every listed file of a dataset. A store that can't be read fails.
+/// Reads every listed file of a dataset. One that is not the dataset's never
+/// stops the rest; a store that can't be read fails.
 fn every_file<R>(store: &dyn Store, layout: &Layout, format: &dyn Format<R>) -> Result<EveryFile<R>, StoreError> {
     let listing = store.list("")?;
     let listed: Vec<String> = listing.iter().map(|e| e.name.clone()).collect();
-    let mut files = Vec::new();
-    let mut several = Vec::new();
+    let mut files = EveryFile { read: Vec::new(), passed_over: Vec::new() };
     for name in layout.files(&listed) {
-        if listed.iter().filter(|n| **n == name).count() > 1 {
-            several.push(name.clone());
+        let mut same = listing.iter().filter(|e| e.name == name);
+        let size = same.next().map_or(0, |e| e.size);
+        if same.next().is_some() {
+            let why = format!("{} holds several files named {name}, and only one is read", store.label());
+            files.passed_over.push((name.clone(), StoreError::data(why)));
         }
-        let size = listing.iter().find(|e| e.name == name).map_or(0, |e| e.size);
         match parse_records(store, &name, size, format) {
-            Err(e) if !matches!(e.kind, Kind::NotFound | Kind::Data) => return Err(e),
-            records => files.push((name, records)),
+            Ok(records) => files.read.push((name, records)),
+            Err(e) if matches!(e.kind, Kind::NotFound | Kind::Data) => files.passed_over.push((name, e)),
+            Err(e) => return Err(e),
         }
     }
-    Ok(EveryFile { files, several })
-}
-
-/// Each device's records of a dataset, by file name. A file that is not the
-/// dataset's (another device's broken or oversized file) is passed over, so it
-/// never stops the rest; a store that can't be read fails.
-fn per_file<R>(store: &dyn Store, layout: &Layout, format: &dyn Format<R>) -> Result<Vec<(String, Vec<R>)>, StoreError> {
-    Ok(records_by_file(every_file(store, layout, format)?.files))
-}
-
-/// The files that gave records, with them.
-fn records_by_file<R>(files: Vec<FileRead<R>>) -> Vec<(String, Vec<R>)> {
-    files.into_iter().filter_map(|(name, records)| Some((name, records.ok()?))).collect()
+    Ok(files)
 }
 
 /// What a read of a dataset found (`read_registers`, `read_members`). With no
@@ -257,20 +240,9 @@ pub struct DatasetRead<R> {
 
 /// Every device's records of a dataset, merged, and the files passed over.
 fn read_dataset<R>(store: &dyn Store, layout: &Layout, format: &dyn Format<R>, merge: fn(Vec<R>) -> HashMap<String, R>) -> Result<DatasetRead<R>, StoreError> {
-    let mut records: Option<Vec<R>> = None;
-    let EveryFile { files, several } = every_file(store, layout, format)?;
-    let not_read = |name: String| {
-        let why = StoreError::data(format!("{} holds several files named {name}, and only one is read", store.label()));
-        (name, why)
-    };
-    let mut passed_over: Vec<_> = several.into_iter().map(not_read).collect();
-    for (name, file) in files {
-        match file {
-            Ok(held) => records.get_or_insert_default().extend(held),
-            Err(e) => passed_over.push((name, e)),
-        }
-    }
-    Ok(DatasetRead { records: records.map(merge), passed_over })
+    let EveryFile { read, passed_over } = every_file(store, layout, format)?;
+    let records = (!read.is_empty()).then(|| merge(read.into_iter().flat_map(|(_, records)| records).collect()));
+    Ok(DatasetRead { records, passed_over })
 }
 
 /// Registers merged: per key, the newest record.
@@ -353,7 +325,7 @@ pub fn own_members(store: &dyn Store, layout: &Layout, device: &str, format: &dy
 /// file (spec §6.6). The app takes the newest across its datasets and stores,
 /// and offers to forget a device quiet for `KEEP_MS`.
 pub fn last_written<R: Timed>(store: &dyn Store, layout: &Layout, device: &str, format: &dyn Format<R>) -> Result<HashMap<String, u64>, StoreError> {
-    let files = per_file(store, layout, format)?;
+    let files = every_file(store, layout, format)?.read;
     Ok(files
         .iter()
         .filter_map(|(name, records)| {
@@ -371,9 +343,10 @@ fn split_gone<'a, R>(files: &'a [(String, Vec<R>)], layout: &Layout, gone: &[Str
 }
 
 /// Deletes the files of forgotten devices; one already gone is fine. A name in
-/// `several` stays: a delete takes every file of the name, also those not read.
-fn drop_files<R>(store: &dyn Store, files: &[&(String, Vec<R>)], several: &[String]) -> Result<(), StoreError> {
-    for (name, _) in files.iter().filter(|(name, _)| !several.contains(name)) {
+/// `passed_over` too stays: a delete takes every file of the name, also those
+/// not read.
+fn drop_files<R>(store: &dyn Store, files: &[&(String, Vec<R>)], passed_over: &[(String, StoreError)]) -> Result<(), StoreError> {
+    for (name, _) in files.iter().filter(|(name, _)| !passed_over.iter().any(|(n, _)| n == name)) {
         match store.delete(name, Precondition::None) {
             Err(e) if e.kind != Kind::NotFound => return Err(e),
             _ => {}
@@ -389,8 +362,7 @@ fn drop_files<R>(store: &dyn Store, files: &[&(String, Vec<R>)], several: &[Stri
 /// moved: the app writes its own file whole, so it keeps them too.
 pub fn forget_registers(store: &dyn Store, layout: &Layout, device: &str, format: &dyn Format<Register>, gone: &[String]) -> Result<Vec<Register>, StoreError> {
     changing_own(store, layout, device, || {
-        let EveryFile { files, several } = every_file(store, layout, format)?;
-        let files = records_by_file(files);
+        let EveryFile { read: files, passed_over } = every_file(store, layout, format)?;
         let (forgotten, kept) = split_gone(&files, layout, gone);
         let rest = merge_registers(kept.into_iter().cloned());
         let moving = merge_registers(forgotten.iter().flat_map(|(_, records)| records.iter().cloned()));
@@ -401,7 +373,7 @@ pub fn forget_registers(store: &dyn Store, layout: &Layout, device: &str, format
             mine.extend(moving.iter().cloned());
             write_own(store, layout, device, format, &mine)?;
         }
-        drop_files(store, &forgotten, &several)?;
+        drop_files(store, &forgotten, &passed_over)?;
         Ok(moving)
     })
 }
@@ -412,8 +384,7 @@ pub fn forget_registers(store: &dyn Store, layout: &Layout, device: &str, format
 /// under stays, as only one of them was read.
 pub fn forget_members(store: &dyn Store, layout: &Layout, device: &str, format: &dyn Format<Member>, gone: &[String]) -> Result<(), StoreError> {
     changing_own(store, layout, device, || {
-        let EveryFile { files, several } = every_file(store, layout, format)?;
-        let files = records_by_file(files);
+        let EveryFile { read: files, passed_over } = every_file(store, layout, format)?;
         let (forgotten, kept) = split_gone(&files, layout, gone);
         let rest = merge_members(kept.into_iter().cloned());
         let moving = merge_members(forgotten.iter().flat_map(|(_, records)| records.iter().cloned()));
@@ -424,7 +395,7 @@ pub fn forget_members(store: &dyn Store, layout: &Layout, device: &str, format: 
             mine.extend(moving);
             write_own(store, layout, device, format, &mine)?;
         }
-        drop_files(store, &forgotten, &several)
+        drop_files(store, &forgotten, &passed_over)
     })
 }
 
@@ -439,21 +410,19 @@ fn old_removal(member: &Member, now: u64) -> bool {
 /// element (or it would come back). True when the file changed.
 pub fn tidy_removals(store: &dyn Store, layout: &Layout, device: &str, format: &dyn Format<Member>, now: u64) -> Result<bool, StoreError> {
     changing_own(store, layout, device, || {
-        let read = every_file(store, layout, format)?;
-        // A file passed over may still add any element.
-        let all_read = read.all_read();
-        let files = read.files;
+        let EveryFile { read: files, passed_over } = every_file(store, layout, format)?;
         // A broken own file stops here: it is never written over.
         let mut mine = own_members(store, layout, device, format)?;
         let before = mine.len();
         // The own file counts even when a listing that lags leaves it out.
-        let merged = merge_members(files.iter().flat_map(|(_, records)| records.iter().flatten()).chain(&mine).cloned());
+        let merged = merge_members(files.iter().flat_map(|(_, records)| records).chain(&mine).cloned());
         let own = layout.own(device);
-        let others = files.iter().filter(|(name, _)| *name != own).flat_map(|(_, records)| records.iter().flatten());
+        let others = files.iter().filter(|(name, _)| *name != own).flat_map(|(_, records)| records);
         let still_added: HashSet<&str> = others.filter(|r| r.present()).map(|r| r.key.as_str()).collect();
+        // A file passed over may still add any element.
         mine.retain(|m| {
             let Some(latest) = merged.get(&m.key) else { return true };
-            !old_removal(latest, now) || (!m.present() && (!all_read || still_added.contains(m.key.as_str())))
+            !old_removal(latest, now) || (!m.present() && (!passed_over.is_empty() || still_added.contains(m.key.as_str())))
         });
         if mine.len() == before {
             return Ok(false);
@@ -519,17 +488,23 @@ pub fn merge_set(
     let mut own_files = Vec::new();
     for store in stores {
         // Why the store can't be read, or the own file's records or why it is broken.
-        let own_file = every_file(*store, layout, format).map(|read| {
-            all_read &= read.all_read();
-            let mut held = Ok(Vec::new());
-            for (name, file) in read.files {
-                records.extend(file.iter().flatten().cloned());
-                // An own file that went after the listing is an empty one.
-                if name == own && !matches!(&file, Err(e) if e.kind == Kind::NotFound) {
-                    held = file;
+        let own_file = every_file(*store, layout, format).map(|EveryFile { read, passed_over }| {
+            all_read &= passed_over.is_empty();
+            let mut held = None;
+            for (name, file) in read {
+                records.extend(file.iter().cloned());
+                if name == own {
+                    held = Some(file);
                 }
             }
-            held
+            // The last reason is the one of the file `get` reads. An own file
+            // that went after the listing is an empty one.
+            let why = passed_over.into_iter().rev().find(|(name, _)| *name == own).map(|(_, e)| e);
+            match (held, why) {
+                (Some(file), _) => Ok(file),
+                (None, Some(e)) if e.kind != Kind::NotFound => Err(e),
+                (None, _) => Ok(Vec::new()),
+            }
         });
         all_read &= own_file.is_ok();
         own_files.push((store.id(), own_file));
@@ -1037,6 +1012,18 @@ mod matrix {
         assert!(merge_on_pc(&[&store], &mine).members.contains_key("x"));
         assert!(!tidy_removals(&store, &books(), "pc", &Json, NOW).unwrap());
         assert_eq!(own_members(&store, &books(), "pc", &Json).unwrap(), mine);
+    }
+
+    #[test]
+    fn an_own_file_with_another_of_its_name_is_compared_by_the_one_read() {
+        let store = FakeStore::new();
+        let mine = [member("a", NOW, None, "pc")];
+        let own = Format::<Member>::render(&Json, &mine).unwrap();
+        store.plant("books-pc.json", &own);
+        store.plant_older("books-pc.json", &own);
+        assert_eq!(merge_on_pc(&[&store], &mine).stores, [("fake", Ok(OwnFile::UpToDate))]);
+        store.vanish_after_listing("books-pc.json");
+        assert_eq!(merge_on_pc(&[&store], &mine).stores, [("fake", Ok(OwnFile::Behind))], "gone, not broken");
     }
 
     #[test]
